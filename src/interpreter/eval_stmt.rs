@@ -579,8 +579,8 @@ impl Interpreter {
         // Hanya untuk array; sisanya dijawab jalur biasa. Pemegang kedua milik lokal polos
         // dilepas DI SINI (ia dikosongkan nanti); binding lain dipegang berdua dan diubah di
         // tempat hanya kalau penyimpanannya masih yang sama.
-        let kini = match env.get(name) {
-            Some(Value::Array(k)) => if env.lokal_polos(name) { None } else { Some(k) },
+        let (kini, n_kini) = match env.get(name) {
+            Some(Value::Array(k)) => { let n = k.len(); (if env.lokal_polos(name) { None } else { Some(k) }, n) }
             _ => return Ok(None),
         };
 
@@ -597,6 +597,26 @@ impl Interpreter {
         // `concat` cuma tanpa-gagal kalau argumennya memang array.
         if matches!(op, Pasti::Concat) && !matches!(arg_nilai, Some(Value::Array(_))) {
             return Ok(None);
+        }
+        // Indeks yang bisa gagal lewat jalur biasa: galatnya tidak boleh meninggalkan binding setengah
+        // diubah (AGI-20261201-23). Di sini cuma bulat yang pasti di dalam bentuk hasilnya.
+        if let Some(i) = &indeks_nilai {
+            let panjang = match (&op, &arg_nilai) {
+                (Pasti::Pop, _) => 2,
+                (Pasti::Push, _) => n_kini + 1,
+                (Pasti::Reverse, _) => n_kini,
+                (Pasti::Concat, Some(Value::Array(b))) => n_kini + b.len(),
+                (Pasti::Concat, _) => return Ok(None),
+            } as i128;
+            if !matches!(i, Value::Int(k) if *k >= -panjang && *k < panjang) {
+                // Argumen sudah dievaluasi sekali: galatnya dihitung atas SALINAN, binding tidak disentuh.
+                let Some(Value::Array(salinan)) = env.get(name) else { unreachable!("array sudah dipastikan di atas") };
+                let h = Self::arr_pasti(op, salinan, arg_nilai);
+                return match self.eval_index(h, i.clone()) {
+                    Ok(v) => { env.set(name, v); Ok(Some(Value::Unit)) }
+                    Err(e) => Err(beri_lokasi_tumbuh(e, s)),
+                };
+            }
         }
 
         // Operasinya sendiri tidak bisa gagal, jadi tidak ada cadangan yang
@@ -634,7 +654,7 @@ impl Interpreter {
             None => { env.set(name, hasil); }
             Some(i) => match self.eval_index(hasil.clone(), i) {
                 Ok(v)  => { env.set(name, v); }
-                Err(e) => { env.set(name, hasil); return Err(e); }
+                Err(e) => { env.set(name, hasil); return Err(beri_lokasi_tumbuh(e, s)); }
             },
         }
         Ok(Some(Value::Unit))
@@ -701,7 +721,7 @@ pub(crate) fn pola_rentang_rune(lo: &Option<Box<Pattern>>, hi: &Option<Box<Patte
 pub(crate) fn banding_batas(n: i128, p: &Pattern) -> Option<std::cmp::Ordering> {
     match p {
         Pattern::Literal { lit: LitKind::Int(a), .. } => Some(n.cmp(&(*a as i128))),
-        Pattern::Literal { lit: LitKind::Float(a), .. } => (n as f64).partial_cmp(a),
+        Pattern::Literal { lit: LitKind::Float(a), .. } => crate::interpreter::banding_bulat_pecahan(n, *a),
         _ => None,
     }
 }

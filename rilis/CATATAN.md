@@ -1,70 +1,56 @@
-JRG 0.6.1 meningkatkan keamanan: delapan celah yang ditemukan lewat audit ditutup, ditambah pesan galat yang menuntun
-pendatang dari bahasa lain, deteksi kebuntuan, dan tiga puluh method baru atas `Option`/`Result`. Dua perubahan bisa
-membuat program lama berperilaku lain, dan pesan galat sekarang berbahasa Inggris secara bawaan; daftarnya di bawah.
+JRG 0.6.4 membawa `--bebas` (program JRG sebagai kernel tanpa sistem operasi), backend `--emit-llvm` yang jauh lebih
+dekat ke interpreter dan VM, `--jit` yang lebih cepat, dan sekitar seratus perbaikan keamanan dari audit. Beberapa
+perubahan bisa membuat program lama berperilaku lain; daftarnya di bagian **Memutus**.
 
-## Keamanan
+## Memutus
 
-- **`zip::extract` dan `tar::extract` tidak lagi bisa menulis ke luar folder tujuan lewat race tautan simbolik.** Pihak
-  lain yang bisa menulis ke folder tujuan dulu dapat mengganti direktori yang sudah diperiksa menjadi tautan di sela
-  pemeriksaan dan penulisan; isi arsip lalu ditulis mengikuti tautan itu. Di Linux dan macOS tiap bagian jalur sekarang
-  dibuka relatif ke folder tujuan tanpa mengikuti tautan.
-- **`--emit-llvm` tidak lagi membocorkan isi memori** saat kunci dict campur tipe ditimpa nilai berjenis lain lalu
-  dibaca lewat `d["a"]`, `d.a` atau `dict::get`. Jenisnya sekarang diperiksa; jenis lain gagal dengan pesan.
-- **Anotasi tipe dan pola yang bersarang sangat dalam ditolak** di 256 tingkat, tidak lagi mematikan `jrgc` karena
-  stack habis (`[][]...int`, `Option<Option<...>>`, `(((...)))`).
-- **`wasm::muat` menolak berkas `.wasm` rusak dengan pesan**, tidak lagi berhenti mendadak.
-- **`wokwok::` tidak lagi berhenti mendadak pada beberapa bentuk array.** `where` dengan kondisi yang di-broadcast
-  membaca tiap operand di posisi yang benar (dulu berhenti, atau membaca posisi yang salah), `reverse` dan reduksi per
-  sumbu atas sumbu berukuran 0 menjawab array kosong, dan `reshape` menolak bentuk yang hasil kalinya meluap atau lebih
-  dari 32 dimensi.
-- **`jvm::` memeriksa kelas objek sebelum diserahkan ke Java.** Objek kelas lain ditolak dengan pesan, bukan jawaban
-  karangan atau JVM yang mati; objek yang dilepas `jvm::lepas` dari goroutine lain tidak lagi bisa terhapus selagi
-  sebuah panggilan memakainya.
-- **`jrgm lsp` tidak lagi mati oleh pesan rusak**: JSON yang bersarang sangat dalam ditolak, pratinjau galat tidak
-  memotong karakter UTF-8, dan literal seperti `true` diperiksa hurufnya.
-- **`http::hanya_publik(true)` menolak lebih banyak bentuk alamat internal IPv6**: SIIT (`::ffff:0:a.b.c.d`), NAT64
-  lokal, Teredo, `2001:db8::/32` dan `100::/64`.
-
-Audit keamanan masih berlanjut. Temuan yang belum selesai diperbaiki masuk 0.6.2.
-
-## Bisa memutus program lama
-
-- **Pesan JRG tampil dalam bahasa Inggris secara bawaan.** Bahasa Indonesia tetap ada: `jrgm language id`,
-  `jrgc --bahasa id`, atau `JRG_BAHASA=id`. Keluaran program tidak berubah; skrip yang membandingkan teks galat perlu
-  memasang bahasanya.
-- **`?` tidak lagi mengubah `None` menjadi `Err` diam-diam**, dan **`var x: T` tanpa nilai awal untuk struct, enum
-  atau `Option` gagal kalau dibaca sebelum diisi** (dulu `nil`). Keduanya dulu menghasilkan nilai yang masuk akal tapi
-  salah; sekarang gagal dengan pesan yang menyebut jalan keluarnya.
-- Batas sumber daya lebih ketat: `proses::jalankan`/`keluaran`, `tok()` dan `dok::tcp_recv_all` berhenti di 256 MiB
-  dan menjawab `Err` (dulu kehabisan memori); klien `http::` menolak jawaban yang terpotong; `jrgm new` menolak folder
-  yang sudah ada; dependensi git `jrgm` cuma lewat https, http, ssh, git dan berkas lokal.
+- **`json::stringify`, `json::pretty` dan `dok::json_encode` menolak struct yang punya field privat.** Dulu field
+  privat ikut tertulis ke JSON (mis. hash sandi), padahal `json::get`/`keys` menyembunyikannya. Sekarang tidak ada
+  yang bocor dan tidak ada yang dibuang diam-diam: pesannya menyebut field-nya dan jalan keluarnya (beri `pub`, atau
+  susun dict berisi field yang boleh keluar).
+- **`int` lawan `float` dibandingkan tepat.** `9007199254740993 == 9007199254740992.0` dulu `true` (bilangan bulat
+  dibulatkan dulu ke `float`), jadi `==` tidak transitif dan `sort` atas angka campur bisa salah urut. Berlaku di
+  `==`, `<`/`>`, pola `match`, dan pengurutan.
+- **`a |> f(x)` berarti `f(a, x)` di semua mesin, dan `a` dievaluasi lebih dulu.** `--vm`/`--jit` dulu menjalankannya
+  sebagai `(f(x))(a)`; argumen bernama dan sebar (`a |> f(b: 1)`, `a |> f(...xs)`) sekarang juga benar.
+- **`spawn |x| { .. }` menolak nama yang belum ada**, dan `spawn { .. }` selalu membawa SALINAN variabel, juga
+  variabel yang kebetulan ditangkap closure (dulu interpreter berbagi isinya dengan pemanggil).
+- **Lebar, panjang dan jumlah negatif disebut apa adanya** (`str::center: lebar tidak boleh negatif`), bukan
+  "index tidak boleh negatif".
 
 ## Baru
 
-- **Tiga puluh method atas `Option` dan `Result`** di semua mesin: `unwrap_or_else`, `ok_or`, `filter`, `or_else`,
-  `map_or`, `zip`, `flatten`, `transpose`, `is_some_and` dan kawan-kawannya.
-- **Kebuntuan dilaporkan.** Kalau semua goroutine menunggu channel dan tidak ada yang bisa maju, programnya berhenti
-  dengan pesan, bukan menggantung selamanya.
-- **Pesan yang menuntun** untuk `elif`, `def`, `for (;;)`, `a ? b : c`, `class`, `public`, `===` dan badan bergaya
-  titik dua: dijawab padanan JRG-nya, dan satu salah tulis tetap satu galat.
-- **`tangkap(f)`** menangkap galat saat jalan sebagai `Result`; **`fs::open`/`read_line`/`read_chunk`** membaca berkas
-  besar bertahap; **`http::tenggat`**, **`wasm::batas_langkah`** dan **`dok::password_needs_rehash`**.
-- **`--emit-llvm`** kini menjalankan potongan tuple berbatas variabel, argumen bernama dan `...` ke nilai fungsi
-  dinamis, dan `json::merge` struct dengan dict. **`--emit-wasm`** membawa builtin `jrgc` ke WebAssembly.
+- **`--bebas`: program JRG jadi kernel x86_64 tanpa sistem operasi** (multiboot di QEMU, `--img` untuk image UEFI di
+  flashdisk, `--layar` untuk konsol framebuffer, `--berkas` untuk sistem berkas RAM). `asli::` menyentuh port,
+  memori, MSR, interupsi, tabel halaman dan layar; papan ketik PS/2 dan USB (xHCI).
+- **Urutan atas `Option`**: `None < Some(..)`, dua `Some` dibanding isinya — `<`, `sort`, `min`/`max` jalan.
+- **`jrgm lint` memperingatkan SQL yang disusun dari data** (`"SELECT .. " + nama`, templat) **dan perintah lewat
+  `sh -c`**, dengan lokasi dan jalan keluarnya (`?` dan argumen terpisah).
+- **LSP**: `references`, `documentHighlight`, `prepareRename`, `rename`.
+- **Pesan menuntun untuk kebiasaan bahasa lain** (`elif`, `def`, `function`, `for (;;)`, ternary `?:`): satu galat
+  yang menyebut padanan JRG.
+- Situs: mesin Praktik memakai VM bytecode di WebAssembly, jadi rekursi dalam jalan di peramban.
 
-## Lebih cepat
+## Diperbaiki
 
-`--jit` lebih cepat lagi: IR milik JRGJIT jadi bawaan, callee disisipkan ke pemanggilnya, dan payload tuple serta
-struct dilipat tanpa dibangun. Biner `--emit-llvm` membebaskan memori sementara tiap putaran loop, dan `match` atas
-bilangan bulat jadi lompatan bertabel. Jawabannya tetap sama persis dengan interpreter dan VM.
+- **`--emit-llvm` jauh lebih dekat ke dua mesin lain**: sapuan 690 program uji menjawab sama di 651 (dulu 629);
+  sisanya ditolak keras dengan alasan yang disebut (terutama `int` 64 bit di sana). Di antaranya `a.fill(v)` yang dulu
+  menjawab salah tanpa pesan, `s.parse_int()`, sebar varian ke struct, `defer` dengan argumen bernama, `fn` bersarang
+  di `defer`, `~x` atas tak bertanda, dan banyak lagi.
+- **`--jit` lebih cepat**: tujuh dari sembilan kernel acuan dalam 1,3x waktu `--emit-llvm`.
 
-Rincian lengkapnya di [CHANGELOG.md](https://github.com/Kodok-Kejepit/jrg/blob/main/CHANGELOG.md).
+## Keamanan
 
-## Pasang
-
-```sh
-curl -fsSL https://raw.githubusercontent.com/Kodok-Kejepit/jrg/main/rilis/pasang.sh | sh
-```
-
-Atau unduh arsip untuk sistem kamu di bawah, lalu periksa dengan berkas `.sha256`-nya. Dokumentasi:
-https://jrg-lang.org
+- **Sekitar seratus temuan audit ditutup** sejak 0.6.1, di antaranya:
+  - `--emit-llvm` dan `--bebas`: beberapa use-after-free (arena yang dipulihkan di loop, pola alternasi yang
+    ditangkap closure, pelepasan handle FFI), nilai `let` yang ikut berubah lewat salinan dangkal, field privat yang
+    terbaca lewat wadah campur, dan `var f: fn` belum diisi yang dipanggil.
+  - `--bebas`: `asli::` tidak bisa lagi melepas atau memetakan ulang bingkai yang masih dipakai atau halaman penjaga;
+    sistem berkas RAM tidak lagi menyimpan penunjuk basi; `--berkas` tidak mengikuti tautan simbolik keluar folder.
+  - `dok::serve`/WebSocket: satu koneksi tidak bisa lagi menghabiskan anggaran badan server; `HEAD`/`204` tanpa badan.
+  - `dok::render`: tidak bisa diputari lewat `<!-- <script>` di dalam `<script>` atau entitas angka (`&#58`).
+  - `re::` tidak lagi beku pada pengulangan bersarang atas pola kosong; `jwt::verify` tidak lagi kuadratik.
+  - `wasm::batas_langkah` tidak bisa diputari; LEB128 kepanjangan ditolak.
+  - Field privat tidak lagi bisa disalin lewat sebar ke struct atau varian lain, atau lewat `json::stringify`.
+  - `let`/`const` tidak bisa lagi ditulis ulang di dalam `select ... default`, kapasitas `make_chan` atau nilai bawaan
+    field.

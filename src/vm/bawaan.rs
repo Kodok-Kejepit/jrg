@@ -116,11 +116,11 @@ impl Vm {
         use VmValue::*;
 
         // I/O
-        self.def("wok",    |a| { crate::host::tulis_baris(&a.iter().map(|v| format!("{}", v)).collect::<Vec<_>>().join(" ")); Ok(VmValue::Unit) });
-        self.def("wok_",   |a| { crate::host::tulis(&a.iter().map(|v| format!("{}", v)).collect::<Vec<_>>().join(" ")); crate::host::siram(); Ok(VmValue::Unit) });
+        self.def("wok",    |a| { let mut s = gabung_tampil(a); s.push('\n'); crate::host::tulis(&s); Ok(VmValue::Unit) });
+        self.def("wok_",   |a| { crate::host::tulis(&gabung_tampil(a)); crate::host::siram(); Ok(VmValue::Unit) });
         self.def("tok",    |a| {
             if !a.is_empty() {
-                crate::host::tulis(&a.iter().map(|v| format!("{}", v)).collect::<Vec<_>>().join(" "));
+                crate::host::tulis(&gabung_tampil(a));
                 crate::host::siram();
             }
             let mut sp = String::new();
@@ -129,8 +129,8 @@ impl Vm {
                 Err(e) => Err(format!("tok: {}", e)),
             }
         });
-        self.def("eprint", |a| { crate::host::galat_baris(&a.iter().map(|v| format!("{}", v)).collect::<Vec<_>>().join(" ")); Ok(VmValue::Unit) });
-        self.def("sprint", |a| Ok(Str(Arc::new(a.iter().map(|v| format!("{}", v)).collect::<Vec<_>>().join(" ")))));
+        self.def("eprint", |a| { crate::host::galat_baris(&gabung_tampil(a)); Ok(VmValue::Unit) });
+        self.def("sprint", |a| Ok(Str(Arc::new(gabung_tampil(a)))));
         // `fmt::wok`/`fmt::wok_`/`fmt::tok`/`fmt::eprint`/`fmt::sprint` adalah ALIAS
         // (tabel alias di bawah). Dulu salinan kedua, dan `fmt::eprint` menjawab `nil`.
 
@@ -233,6 +233,31 @@ impl Vm {
                 },
                 lain => return Err(crate::interpreter::pesan_sebar_bukan_wadah(&lain.type_name_penuh())),
             };
+            // Sebar MEMBACA tiap field basis yang tidak ditimpa literalnya: aturan bacanya sama dengan `v.f` (dict:
+            // AGI-20261119-37; struct lain: AGI-20261201-20), kecuali sasarannya memegang deklarasi privat yang sama.
+            if let VmValue::Map(b) = basis {
+                if let super::value::Label::Struct(t) = &b.label {
+                    if tipe.as_str() == "dict" && crate::interpreter::galat_index::HANDLE_PUSTAKA.contains(&t.as_ref())
+                        && super::visibilitas::field_dideklarasikan(t).is_none() {
+                        return Err(crate::interpreter::galat_index::sebar_pegangan(t));
+                    }
+                    let diri = match a.get(3) { Some(Str(d)) => Some(d.as_str()), _ => None };
+                    let tulis: Vec<String> = match a.get(4) {
+                        Some(Array(v)) => v.lock().unwrap().iter().map(|x| x.to_string()).collect(),
+                        _ => Vec::new(),
+                    };
+                    let varian = matches!(a.get(2), Some(Array(_)));
+                    let mut kunci: Vec<String> = isi.lock().unwrap().keys().map(|k| k.to_string())
+                        .filter(|k| !tulis.contains(k)).collect();
+                    kunci.sort();
+                    for k in kunci {
+                        let Some(asal) = super::visibilitas::pemilik_privat(t, &k) else { continue };
+                        if !varian && tipe.as_str() != "dict"
+                            && super::visibilitas::pemilik_privat(tipe, &k).as_deref() == Some(asal.as_str()) { continue; }
+                        super::visibilitas::periksa(t, &k, diri)?;
+                    }
+                }
+            }
             let sasaran = match a.get(2) {
                 Some(Array(v)) => Some((v.lock().unwrap().iter().map(|x| x.to_string()).collect::<Vec<String>>(),
                     format!("varian `{}`", tipe))),
@@ -432,12 +457,12 @@ impl Vm {
         });
         self.def("ptr::get", |a| {
             let cell = vm_ptr_cell(a.get(0).unwrap_or(&Nil), "ptr::get")?;
-            let value = cell.lock().unwrap().clone();
+            let value = crate::dok::ptr::kunci_sel(&cell)?.clone();
             Ok(value)
         });
         self.def("ptr::set", |a| {
             let cell = vm_ptr_cell(a.get(0).unwrap_or(&Nil), "ptr::set")?;
-            *cell.lock().unwrap() = a.get(1).cloned().unwrap_or(Nil);
+            *crate::dok::ptr::kunci_sel(&cell)? = a.get(1).cloned().unwrap_or(Nil);
             Ok(Unit)
         });
         self.def("ptr::free", |a| {
@@ -498,15 +523,8 @@ impl Vm {
             // Kapasitas yang bukan `int` DITOLAK, tidak dijatuhkan jadi 0.
             let cap = match a.get(0) {
                 None => 0,
-                Some(Int(n)) if *n >= 0 => {
-                    // Kapasitas menentukan besar buffer yang dialokasi, jadi
-                    // batasnya diperiksa sebelum alokasinya — tanpa ini
-                    // `Chan::new(1e18)` mematikan proses dengan `capacity overflow`.
-                    crate::interpreter::cek_batas_elemen("Chan::new", *n)?;
-                    *n as usize
-                }
-                Some(Int(n)) => return Err(crate::interpreter::pesan_kapasitas_chan(Some(*n), "int")),
-                Some(v) => return Err(crate::interpreter::pesan_kapasitas_chan(None, &v.type_name_penuh())),
+                Some(v) => crate::interpreter::kapasitas_chan(
+                    if let Int(n) = v { Some(*n) } else { None }, &v.type_name_penuh(), true)?,
             };
             Ok(Channel(VmChannel::new(cap)))
         });
@@ -641,7 +659,7 @@ impl Vm {
         }
         self.def("arr::push", |a| match (a.get(0), a.get(1)) {
             (Some(Array(v)), Some(item)) => {
-                let mut isi = v.lock().unwrap().clone();
+                let mut isi = v.lock().unwrap().to_vec();
                 isi.push(item.clone());
                 Ok(VmValue::array(isi))
             }
@@ -654,8 +672,8 @@ impl Vm {
                 // Larik yang dipindahkan ke sini (`a = arr::pop(a)[0]`, `b, x = b.pop()`) cuma dipegang
                 // argumen ini: isinya diambil, bukan disalin utuh — itu yang membuat pop berulang kuadrat.
                 let mut isi = if Arc::strong_count(v) == 1 && Arc::weak_count(v) == 0 {
-                    std::mem::take(&mut *v.lock().unwrap())
-                } else { v.lock().unwrap().clone() };
+                    std::mem::take(&mut **v.lock().unwrap())
+                } else { v.lock().unwrap().to_vec() };
                 let diambil = match isi.pop() {
                     Some(x) => vm_some(x),
                     None    => vm_none(),
@@ -871,4 +889,53 @@ impl Vm {
 fn bukan_channel(nama: &str, a: &[VmValue]) -> String {
     crate::interpreter::pesan_arg_harus_channel(
         nama, &a.first().map(|v| v.type_name_penuh()).unwrap_or_else(|| "nil".into()))
+}
+
+/// Tampilan argumen cetak dipisah satu spasi (`wok`, `eprint`, `sprint`, ...): satu penyangga, bulat 64 bit dan teks
+/// ditulis langsung, selebihnya lewat `Display` (hook `to_string` sudah diterapkan sebelum bawaan cetak dipanggil).
+pub(crate) fn gabung_tampil(a: &[VmValue]) -> String {
+    use std::fmt::Write;
+    let mut s: Vec<u8> = Vec::with_capacity(a.len() * 21);
+    for (k, v) in a.iter().enumerate() {
+        if k > 0 { s.push(b' '); }
+        match v {
+            VmValue::Int(n) => match i64::try_from(*n) {
+                Ok(x) => tulis_bulat(&mut s, x),
+                Err(_) => s.extend_from_slice(n.to_string().as_bytes()),
+            },
+            VmValue::Str(t) => s.extend_from_slice(t.as_bytes()),
+            lain => {
+                let mut t = String::new();
+                let _ = write!(t, "{}", lain);
+                s.extend_from_slice(t.as_bytes());
+            }
+        }
+    }
+    // Aman: cuma potongan `str` utuh dan digit/spasi ASCII yang ditulis.
+    unsafe { String::from_utf8_unchecked(s) }
+}
+
+/// Desimal bulat 64 bit, sama dengan `Display` atas `i128`: dua digit sekali lewat tabel.
+pub(crate) fn tulis_bulat(s: &mut Vec<u8>, n: i64) {
+    const DUA: &[u8; 200] = b"0001020304050607080910111213141516171819202122232425262728293031323334353637383940414243444546474849\
+5051525354555657585960616263646566676869707172737475767778798081828384858687888990919293949596979899";
+    let mut b = [0u8; 20];
+    let mut i = b.len();
+    let mut x = n.unsigned_abs();
+    while x >= 100 {
+        let d = (x % 100) as usize * 2;
+        x /= 100;
+        i -= 2;
+        b[i..i + 2].copy_from_slice(&DUA[d..d + 2]);
+    }
+    if x >= 10 {
+        let d = x as usize * 2;
+        i -= 2;
+        b[i..i + 2].copy_from_slice(&DUA[d..d + 2]);
+    } else {
+        i -= 1;
+        b[i] = b'0' + x as u8;
+    }
+    if n < 0 { s.push(b'-'); }
+    s.extend_from_slice(&b[i..]);
 }

@@ -175,6 +175,50 @@ fn konformans_semantik_nilai_jalan_di_dua_backend() {
 
 /// Program yang WAJIB ditolak oleh KEDUA backend, dengan alasan yang sama.
 const DITOLAK_DUA_BACKEND: &[(&str, &str, &str, &str)] = &[
+    // AGI-20261202-01: `spawn |x|` atas nama yang belum ada (interpreter dulu menjalankannya dengan `nil`).
+    ("spawn menangkap nama yang belum ada", "package main\npub fn main() {\n    spawn |hantu| { wok(hantu) }\n}\n",
+     "`hantu` belum ada di sini", "spawn tidak bisa menangkap local `hantu`"),
+    // AGI-20261201-21: pemeriksa mutabilitas menelusuri `select ... default`, kapasitas `make_chan`, default field.
+    ("let ditugasi di select default", "package main\npub fn main() {\n    let x = 1\n    let ch = make_chan(int)\n    select {\n        case _ := <-ch: {}\n        default: { x = 2 }\n    }\n    wok(x)\n}\n",
+     "tidak bisa ditugasi ulang", "tidak bisa ditugasi ulang"),
+    ("let ditugasi di kapasitas make_chan", "package main\npub fn main() {\n    let x = 1\n    let _ = make_chan(int, { x = 2; 1 })\n    wok(x)\n}\n",
+     "tidak bisa ditugasi ulang", "tidak bisa ditugasi ulang"),
+    ("let modul ditugasi di default field", "package main\nlet Y = 1\nstruct S { pub a: int = { Y = 2; 3 } }\npub fn main() {\n    wok(S {}, Y)\n}\n",
+     "tidak bisa ditugasi ulang", "tidak bisa ditugasi ulang"),
+    ("closure fn dengan tipe kembalian tak sah", "package main\npub fn main() { let f = fn(x) -> [] { return x }\n wok(f(1)) }", "harusnya ada tipe", "harusnya ada tipe"),
+    ("future::race atas tugas yang tak pernah selesai dilaporkan buntu (AGI-20261120-24)", "package main\npub fn main() {\n let ch = Chan::new(0)\n let f = Future::new(|| { return <-ch })\n let g = Future::new(|| { return <-ch })\n wok(future::race([f, g]))\n}", "kebuntuan", "kebuntuan"),
+    ("json::parse menolak karakter kendali mentah di teks (AGI-20261119-42)", "package main\npub fn main() { wok(json::parse(\"\\\"a\\tb\\\"\")) }", "karakter kendali U+0009", "karakter kendali U+0009"),
+    ("kebuntuan: select satu case tanpa pengirim (AGI-20261119-52)", "fn main() {\n    let ch = Chan::new(0)\n    wok(\"mulai\")\n    select { case v := <-ch: { wok(\"terima\", v) } }\n}\n",
+     "kebuntuan: semua goroutine sedang menunggu channel", "kebuntuan: semua goroutine sedang menunggu channel"),
+    ("kebuntuan: select banyak case tanpa pengirim (AGI-20261119-52)", "fn main() {\n    let a = Chan::new(0)\n    let b = Chan::new(0)\n    wok(\"mulai\")\n    select {\n        case v := <-a: { wok(\"a\", v) }\n        case w := <-b: { wok(\"b\", w) }\n    }\n}\n",
+     "kebuntuan: semua goroutine sedang menunggu channel", "kebuntuan: semua goroutine sedang menunggu channel"),
+    ("kebuntuan: dua kunci AB-BA (AGI-20261119-44)", "fn main() {\n    let m1 = Mutex::new()\n    let m2 = Mutex::new()\n    let siap = Chan::new(0)\n    m1.lock()\n    spawn { m2.lock(); siap <- true; m1.lock() }\n    <-siap\n    m2.lock()\n    wok(\"tidak sampai\")\n}\n",
+     "kebuntuan: semua goroutine sedang menunggu channel", "kebuntuan: semua goroutine sedang menunggu channel"),
+    ("kebuntuan: goroutine menunggu kunci, main menunggu channel darinya (AGI-20261119-44)", "fn main() {\n    let m = Mutex::new()\n    let ch = Chan::new(0)\n    m.lock()\n    spawn { m.lock(); ch <- 1 }\n    wok(<-ch)\n}\n",
+     "kebuntuan: semua goroutine sedang menunggu channel", "kebuntuan: semua goroutine sedang menunggu channel"),
+    ("kebuntuan: main selesai memegang kunci yang ditunggu goroutine (AGI-20261119-44)", "fn main() {\n    let m = Mutex::new()\n    m.lock()\n    spawn { m.lock(); wok(\"dapat\") }\n    wok(\"main selesai\")\n}\n",
+     "kebuntuan: semua goroutine sedang menunggu channel", "kebuntuan: semua goroutine sedang menunggu channel"),
+    ("kebuntuan: Future membaca pointer di tengah ptr::update yang menunggunya (AGI-20261120-17)", "fn main() {\n    let p = ptr::new(1)\n    ptr::update(p, |x| { let f = Future::new(|| ptr::get(p)); x + future::await(f) })\n    wok(\"tidak sampai\")\n}\n",
+     "kebuntuan: semua goroutine sedang menunggu channel", "kebuntuan: semua goroutine sedang menunggu channel"),
+    ("pola: aritas varian di dalam pola atau", "package main\npub fn main() { wok(match Some(1) { None | Some(_, _) => 0, _ => 1 }) }", "butuh 1 sub-pola, dapat 2", "butuh 1 sub-pola, dapat 2"),
+    ("pola: aritas varian di dalam pola array", "package main\npub fn main() { wok(match [1, Some(1)] { [_, ..., Some(_, _)] => 0, _ => 1 }) }", "butuh 1 sub-pola, dapat 2", "butuh 1 sub-pola, dapat 2"),
+    ("asli:: di luar kernel --bebas", "package main\npub fn main() { wok(1)\n asli::outb(0x3F8, 65) }", "cuma ada di kernel `jrgc --bebas`", "cuma ada di kernel `jrgc --bebas`"),
+    ("parameter pengumpul bukan yang terakhir", "package main\nfn f(a..., b) { return 1 }\npub fn main() { wok(f(1, 2)) }", "harus yang terakhir", "harus yang terakhir"),
+    // #1078 (AGI-20261119-03): rantai operator kiri, postfix, dan `else if let` dulu memutari batas 256 lalu SIGABRT.
+    ("sarang rantai operator ditolak, bukan crash", "package main\npub fn main() { let x = 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1\n wok(x) }", "sarang terlalu dalam", "sarang terlalu dalam"),
+    ("sarang rantai method ditolak, bukan crash", "package main\npub fn main() { let s = \"a\"\n wok(s.len().to_string().len().to_string().len().to_string().len().to_string().len().to_string().len().to_string().len().to_string().len().to_string().len().to_string().len().to_string().len().to_string().len().to_string().len().to_string().len().to_string().len().to_string().len().to_string().len().to_string().len().to_string().len().to_string().len().to_string().len().to_string().len().to_string().len().to_string().len().to_string().len().to_string().len().to_string().len().to_string().len().to_string().len().to_string().len().to_string().len().to_string().len().to_string().len().to_string().len().to_string().len().to_string().len().to_string().len().to_string().len().to_string().len().to_string().len().to_string().len().to_string().len().to_string().len().to_string().len().to_string().len().to_string().len().to_string().len().to_string().len().to_string().len().to_string().len().to_string().len().to_string().len().to_string().len().to_string().len().to_string().len().to_string().len().to_string().len().to_string().len().to_string().len().to_string().len().to_string().len().to_string().len().to_string().len().to_string().len().to_string().len().to_string().len().to_string().len().to_string().len().to_string().len().to_string().len().to_string().len().to_string().len().to_string().len().to_string().len().to_string().len().to_string().len().to_string().len().to_string().len().to_string().len().to_string().len().to_string().len().to_string().len().to_string().len().to_string().len().to_string().len().to_string().len().to_string().len().to_string().len().to_string().len().to_string().len().to_string().len().to_string().len().to_string().len().to_string().len().to_string().len().to_string().len().to_string().len().to_string().len().to_string().len().to_string().len().to_string().len().to_string().len().to_string().len().to_string().len().to_string().len().to_string().len().to_string().len().to_string().len().to_string().len().to_string().len().to_string().len().to_string().len().to_string().len().to_string().len().to_string().len().to_string().len().to_string().len().to_string().len().to_string().len().to_string().len().to_string().len().to_string().len().to_string().len().to_string().len().to_string().len().to_string().len().to_string().len().to_string().len().to_string().len().to_string().len().to_string().len().to_string().len().to_string().len().to_string().len().to_string().len().to_string().len().to_string().len().to_string().len().to_string().len().to_string().len().to_string().len().to_string().len().to_string().len().to_string().len().to_string().len().to_string().len().to_string().len().to_string().len().to_string().len().to_string().len().to_string().len().to_string().len().to_string().len().to_string().len().to_string().len().to_string().len().to_string().len().to_string().len().to_string().len().to_string().len().to_string().len().to_string().len().to_string().len().to_string().len().to_string().len().to_string().len().to_string().len().to_string().len().to_string().len().to_string().len().to_string().len().to_string().len().to_string().len().to_string().len().to_string().len().to_string().len().to_string().len().to_string().len().to_string().len().to_string().len().to_string().len().to_string().len().to_string().len().to_string().len().to_string().len().to_string().len().to_string().len().to_string().len().to_string().len().to_string().len().to_string().len().to_string().len().to_string().len().to_string().len().to_string().len().to_string().len().to_string().len().to_string().len().to_string().len().to_string().len().to_string().len().to_string().len().to_string().len().to_string().len().to_string().len().to_string().len().to_string().len().to_string().len().to_string().len().to_string().len().to_string().len().to_string().len().to_string().len().to_string().len().to_string().len().to_string().len().to_string().len().to_string().len().to_string().len().to_string().len().to_string().len().to_string().len().to_string().len().to_string().len().to_string().len().to_string().len().to_string().len().to_string().len().to_string().len().to_string().len().to_string().len().to_string().len().to_string().len().to_string().len().to_string().len().to_string().len().to_string().len().to_string().len().to_string().len().to_string().len().to_string().len().to_string().len().to_string().len().to_string().len().to_string().len().to_string().len().to_string().len().to_string().len().to_string().len().to_string().len().to_string().len().to_string().len().to_string().len().to_string().len().to_string().len().to_string().len().to_string().len().to_string().len().to_string().len().to_string().len().to_string().len().to_string().len().to_string().len().to_string().len().to_string().len().to_string().len().to_string().len().to_string().len().to_string().len().to_string().len().to_string().len().to_string().len().to_string().len().to_string().len().to_string().len().to_string().len().to_string().len().to_string().len().to_string().len().to_string().len().to_string().len().to_string().len().to_string().len().to_string().len().to_string().len().to_string().len().to_string().len().to_string().len().to_string().len().to_string().len().to_string().len().to_string().len().to_string().len().to_string().len().to_string().len().to_string().len().to_string().len().to_string().len().to_string().len().to_string().len().to_string()) }", "sarang terlalu dalam", "sarang terlalu dalam"),
+    ("sarang else-if-let ditolak, bukan crash", "package main\npub fn main() { let o = Some(1)\n if let Some(a) = o { wok(1) } else if let Some(b) = o { wok(2) } else if let Some(b) = o { wok(2) } else if let Some(b) = o { wok(2) } else if let Some(b) = o { wok(2) } else if let Some(b) = o { wok(2) } else if let Some(b) = o { wok(2) } else if let Some(b) = o { wok(2) } else if let Some(b) = o { wok(2) } else if let Some(b) = o { wok(2) } else if let Some(b) = o { wok(2) } else if let Some(b) = o { wok(2) } else if let Some(b) = o { wok(2) } else if let Some(b) = o { wok(2) } else if let Some(b) = o { wok(2) } else if let Some(b) = o { wok(2) } else if let Some(b) = o { wok(2) } else if let Some(b) = o { wok(2) } else if let Some(b) = o { wok(2) } else if let Some(b) = o { wok(2) } else if let Some(b) = o { wok(2) } else if let Some(b) = o { wok(2) } else if let Some(b) = o { wok(2) } else if let Some(b) = o { wok(2) } else if let Some(b) = o { wok(2) } else if let Some(b) = o { wok(2) } else if let Some(b) = o { wok(2) } else if let Some(b) = o { wok(2) } else if let Some(b) = o { wok(2) } else if let Some(b) = o { wok(2) } else if let Some(b) = o { wok(2) } else if let Some(b) = o { wok(2) } else if let Some(b) = o { wok(2) } else if let Some(b) = o { wok(2) } else if let Some(b) = o { wok(2) } else if let Some(b) = o { wok(2) } else if let Some(b) = o { wok(2) } else if let Some(b) = o { wok(2) } else if let Some(b) = o { wok(2) } else if let Some(b) = o { wok(2) } else if let Some(b) = o { wok(2) } else if let Some(b) = o { wok(2) } else if let Some(b) = o { wok(2) } else if let Some(b) = o { wok(2) } else if let Some(b) = o { wok(2) } else if let Some(b) = o { wok(2) } else if let Some(b) = o { wok(2) } else if let Some(b) = o { wok(2) } else if let Some(b) = o { wok(2) } else if let Some(b) = o { wok(2) } else if let Some(b) = o { wok(2) } else if let Some(b) = o { wok(2) } else if let Some(b) = o { wok(2) } else if let Some(b) = o { wok(2) } else if let Some(b) = o { wok(2) } else if let Some(b) = o { wok(2) } else if let Some(b) = o { wok(2) } else if let Some(b) = o { wok(2) } else if let Some(b) = o { wok(2) } else if let Some(b) = o { wok(2) } else if let Some(b) = o { wok(2) } else if let Some(b) = o { wok(2) } else if let Some(b) = o { wok(2) } else if let Some(b) = o { wok(2) } else if let Some(b) = o { wok(2) } else if let Some(b) = o { wok(2) } else if let Some(b) = o { wok(2) } else if let Some(b) = o { wok(2) } else if let Some(b) = o { wok(2) } else if let Some(b) = o { wok(2) } else if let Some(b) = o { wok(2) } else if let Some(b) = o { wok(2) } else if let Some(b) = o { wok(2) } else if let Some(b) = o { wok(2) } else if let Some(b) = o { wok(2) } else if let Some(b) = o { wok(2) } else if let Some(b) = o { wok(2) } else if let Some(b) = o { wok(2) } else if let Some(b) = o { wok(2) } else if let Some(b) = o { wok(2) } else if let Some(b) = o { wok(2) } else if let Some(b) = o { wok(2) } else if let Some(b) = o { wok(2) } else if let Some(b) = o { wok(2) } else if let Some(b) = o { wok(2) } else if let Some(b) = o { wok(2) } else if let Some(b) = o { wok(2) } else if let Some(b) = o { wok(2) } else if let Some(b) = o { wok(2) } else if let Some(b) = o { wok(2) } else if let Some(b) = o { wok(2) } else if let Some(b) = o { wok(2) } else if let Some(b) = o { wok(2) } else if let Some(b) = o { wok(2) } else if let Some(b) = o { wok(2) } else if let Some(b) = o { wok(2) } else if let Some(b) = o { wok(2) } else if let Some(b) = o { wok(2) } else if let Some(b) = o { wok(2) } else if let Some(b) = o { wok(2) } else if let Some(b) = o { wok(2) } else if let Some(b) = o { wok(2) } else if let Some(b) = o { wok(2) } else if let Some(b) = o { wok(2) } else if let Some(b) = o { wok(2) } else if let Some(b) = o { wok(2) } else if let Some(b) = o { wok(2) } else if let Some(b) = o { wok(2) } else if let Some(b) = o { wok(2) } else if let Some(b) = o { wok(2) } else if let Some(b) = o { wok(2) } else if let Some(b) = o { wok(2) } else if let Some(b) = o { wok(2) } else if let Some(b) = o { wok(2) } else if let Some(b) = o { wok(2) } else if let Some(b) = o { wok(2) } else if let Some(b) = o { wok(2) } else if let Some(b) = o { wok(2) } else if let Some(b) = o { wok(2) } else if let Some(b) = o { wok(2) } else if let Some(b) = o { wok(2) } else if let Some(b) = o { wok(2) } else if let Some(b) = o { wok(2) } else if let Some(b) = o { wok(2) } else if let Some(b) = o { wok(2) } else if let Some(b) = o { wok(2) } else if let Some(b) = o { wok(2) } else if let Some(b) = o { wok(2) } else if let Some(b) = o { wok(2) } else if let Some(b) = o { wok(2) } else if let Some(b) = o { wok(2) } else if let Some(b) = o { wok(2) } else if let Some(b) = o { wok(2) } else if let Some(b) = o { wok(2) } else if let Some(b) = o { wok(2) } else if let Some(b) = o { wok(2) } else if let Some(b) = o { wok(2) } else if let Some(b) = o { wok(2) } else if let Some(b) = o { wok(2) } else if let Some(b) = o { wok(2) } else if let Some(b) = o { wok(2) } else if let Some(b) = o { wok(2) } else if let Some(b) = o { wok(2) } else if let Some(b) = o { wok(2) } else if let Some(b) = o { wok(2) } else if let Some(b) = o { wok(2) } else if let Some(b) = o { wok(2) } else if let Some(b) = o { wok(2) } else if let Some(b) = o { wok(2) } else if let Some(b) = o { wok(2) } else if let Some(b) = o { wok(2) } else if let Some(b) = o { wok(2) } else if let Some(b) = o { wok(2) } else if let Some(b) = o { wok(2) } else if let Some(b) = o { wok(2) } else if let Some(b) = o { wok(2) } else if let Some(b) = o { wok(2) } else if let Some(b) = o { wok(2) } else if let Some(b) = o { wok(2) } else if let Some(b) = o { wok(2) } else if let Some(b) = o { wok(2) } else if let Some(b) = o { wok(2) } else if let Some(b) = o { wok(2) } else if let Some(b) = o { wok(2) } else if let Some(b) = o { wok(2) } else if let Some(b) = o { wok(2) } else if let Some(b) = o { wok(2) } else if let Some(b) = o { wok(2) } else if let Some(b) = o { wok(2) } else if let Some(b) = o { wok(2) } else if let Some(b) = o { wok(2) } else if let Some(b) = o { wok(2) } else if let Some(b) = o { wok(2) } else if let Some(b) = o { wok(2) } else if let Some(b) = o { wok(2) } else if let Some(b) = o { wok(2) } else if let Some(b) = o { wok(2) } else if let Some(b) = o { wok(2) } else if let Some(b) = o { wok(2) } else if let Some(b) = o { wok(2) } else if let Some(b) = o { wok(2) } else if let Some(b) = o { wok(2) } else if let Some(b) = o { wok(2) } else if let Some(b) = o { wok(2) } else if let Some(b) = o { wok(2) } else if let Some(b) = o { wok(2) } else if let Some(b) = o { wok(2) } else if let Some(b) = o { wok(2) } else if let Some(b) = o { wok(2) } else if let Some(b) = o { wok(2) } else if let Some(b) = o { wok(2) } else if let Some(b) = o { wok(2) } else if let Some(b) = o { wok(2) } else if let Some(b) = o { wok(2) } else if let Some(b) = o { wok(2) } else if let Some(b) = o { wok(2) } else if let Some(b) = o { wok(2) } else if let Some(b) = o { wok(2) } else if let Some(b) = o { wok(2) } else if let Some(b) = o { wok(2) } else if let Some(b) = o { wok(2) } else if let Some(b) = o { wok(2) } else if let Some(b) = o { wok(2) } else if let Some(b) = o { wok(2) } else if let Some(b) = o { wok(2) } else if let Some(b) = o { wok(2) } else if let Some(b) = o { wok(2) } else if let Some(b) = o { wok(2) } else if let Some(b) = o { wok(2) } else if let Some(b) = o { wok(2) } else if let Some(b) = o { wok(2) } else if let Some(b) = o { wok(2) } else if let Some(b) = o { wok(2) } else if let Some(b) = o { wok(2) } else if let Some(b) = o { wok(2) } else if let Some(b) = o { wok(2) } else if let Some(b) = o { wok(2) } else if let Some(b) = o { wok(2) } else if let Some(b) = o { wok(2) } else if let Some(b) = o { wok(2) } else if let Some(b) = o { wok(2) } else if let Some(b) = o { wok(2) } else if let Some(b) = o { wok(2) } else if let Some(b) = o { wok(2) } else if let Some(b) = o { wok(2) } else if let Some(b) = o { wok(2) } else if let Some(b) = o { wok(2) } else if let Some(b) = o { wok(2) } else if let Some(b) = o { wok(2) } else if let Some(b) = o { wok(2) } else if let Some(b) = o { wok(2) } else if let Some(b) = o { wok(2) } else if let Some(b) = o { wok(2) } else if let Some(b) = o { wok(2) } else if let Some(b) = o { wok(2) } else if let Some(b) = o { wok(2) } else if let Some(b) = o { wok(2) } else if let Some(b) = o { wok(2) } else if let Some(b) = o { wok(2) } else if let Some(b) = o { wok(2) } else if let Some(b) = o { wok(2) } else if let Some(b) = o { wok(2) } else if let Some(b) = o { wok(2) } else if let Some(b) = o { wok(2) } else if let Some(b) = o { wok(2) } else if let Some(b) = o { wok(2) } else if let Some(b) = o { wok(2) } else if let Some(b) = o { wok(2) } else if let Some(b) = o { wok(2) } else if let Some(b) = o { wok(2) } else if let Some(b) = o { wok(2) } else if let Some(b) = o { wok(2) } else if let Some(b) = o { wok(2) } else if let Some(b) = o { wok(2) } else if let Some(b) = o { wok(2) } else if let Some(b) = o { wok(2) } else if let Some(b) = o { wok(2) } else if let Some(b) = o { wok(2) } else if let Some(b) = o { wok(2) } else if let Some(b) = o { wok(2) } else if let Some(b) = o { wok(2) } else if let Some(b) = o { wok(2) } else if let Some(b) = o { wok(2) } else if let Some(b) = o { wok(2) } else if let Some(b) = o { wok(2) } else if let Some(b) = o { wok(2) } else if let Some(b) = o { wok(2) } else if let Some(b) = o { wok(2) } else if let Some(b) = o { wok(2) } else if let Some(b) = o { wok(2) } else if let Some(b) = o { wok(2) } else if let Some(b) = o { wok(2) } else if let Some(b) = o { wok(2) } else if let Some(b) = o { wok(2) } else if let Some(b) = o { wok(2) } else if let Some(b) = o { wok(2) } else if let Some(b) = o { wok(2) } else if let Some(b) = o { wok(2) } else if let Some(b) = o { wok(2) } else if let Some(b) = o { wok(2) } else if let Some(b) = o { wok(2) } else if let Some(b) = o { wok(2) } else if let Some(b) = o { wok(2) } else if let Some(b) = o { wok(2) } else if let Some(b) = o { wok(2) } else if let Some(b) = o { wok(2) } else if let Some(b) = o { wok(2) } else if let Some(b) = o { wok(2) } else if let Some(b) = o { wok(2) } else if let Some(b) = o { wok(2) } else if let Some(b) = o { wok(2) } else if let Some(b) = o { wok(2) } else if let Some(b) = o { wok(2) } else if let Some(b) = o { wok(2) } else if let Some(b) = o { wok(2) } else if let Some(b) = o { wok(2) } else if let Some(b) = o { wok(2) } else if let Some(b) = o { wok(2) } else if let Some(b) = o { wok(2) } else if let Some(b) = o { wok(2) } else if let Some(b) = o { wok(2) }\n}", "sarang terlalu dalam", "sarang terlalu dalam"),
+    ("argumen bernama di pemanggilan method", "package main\nstruct S { v: int }\nimpl S { fn m(self, a, b = 0) { return a + b } }\npub fn main() { let s = S { v: 1 }\n wok(s.m(1, b: 2)) }", "belum didukung di pemanggilan method", "belum didukung di pemanggilan method"),
+    ("pecahan heksadesimal dijelaskan", "package main\npub fn main() { wok(0x1p1) }", "pecahan heksadesimal", "pecahan heksadesimal"),
+    // 2026-11-19 (AGI-20261119-05): `json::get`/`has`/`keys`/`values`/`merge` melihat handle pustaka, enum dan field privat
+    // sebagai dict biasa — memalsukan id handle orang lain, menimpa field privat, merusak tipe enum.
+    ("json::merge memalsukan handle pustaka", "package main\npub fn main() { let mine = ptr::new(\"a\")\n let forged = json::merge(mine, {\"id\": 1})\n wok(ptr::get(forged)) }", "adalah pegangan pustaka `ptr`", "adalah pegangan pustaka `ptr`"),
+    ("json::get membaca id handle pustaka", "package main\npub fn main() { let mine = ptr::new(\"a\")\n wok(json::get(mine, \"id\")) }", "adalah pegangan pustaka `ptr`", "adalah pegangan pustaka `ptr`"),
+    ("json::keys atas enum", "package main\npub fn main() { wok(json::keys(Option::Some(42))) }", "harus dict atau struct", "harus dict atau struct"),
+    ("json::merge merusak enum", "package main\npub fn main() { wok(json::merge(Option::Some(42), {\"x\": 1})) }", "harus dict atau struct", "harus dict atau struct"),
+    ("json::get membaca field privat", "package main\nstruct Akun { pub nama: string, _saldo: int }\nfn buat(n: string, s: int) -> Akun { return Akun { nama: n, _saldo: s } }\npub fn main() { let a = buat(\"budi\", 100)\n wok(json::get(a, \"_saldo\")) }", "bersifat private", "bersifat private"),
+    ("json::has atas field privat", "package main\nstruct Akun { pub nama: string, _saldo: int }\nfn buat(n: string, s: int) -> Akun { return Akun { nama: n, _saldo: s } }\npub fn main() { let a = buat(\"budi\", 100)\n wok(json::has(a, \"_saldo\")) }", "bersifat private", "bersifat private"),
+    ("json::merge menimpa field privat", "package main\nstruct Akun { pub nama: string, _saldo: int }\nfn buat(n: string, s: int) -> Akun { return Akun { nama: n, _saldo: s } }\npub fn main() { let a = buat(\"budi\", 100)\n wok(json::merge(a, {\"_saldo\": 999999})) }", "bersifat private", "bersifat private"),
     // 2026-11-18 (Bayu, parser pintar): bentuk dari bahasa lain dijawab padanan JRG-nya, bukan galat generik.
     ("class jadi struct/enum/trait", "package main\nclass Foo { }\n", "`class` bukan bentuk JRG", "`class` bukan bentuk JRG"),
     ("interface jadi trait", "package main\ninterface X { }\n", "`interface` bukan bentuk JRG", "`interface` bukan bentuk JRG"),
@@ -198,9 +242,15 @@ const DITOLAK_DUA_BACKEND: &[(&str, &str, &str, &str)] = &[
     ("var dibaca sesudah cabang yang tidak mengisinya", "package main\nstruct D { pub x: int }\npub fn main() { var d: D\n if len(\"ab\") > 5 { d = D { x: 1 } }\n wok(d.x) }", "`d` dibaca sebelum diisi", "`d` dibaca sebelum diisi"),
     // Parser pintar 2026-11-18: bentuk dari bahasa lain dijawab padanannya (`antrean-fase.md` "Parser pintar").
     ("parser: elif", "var x = 2\nif x == 1 {\n wok(1)\n} elif x == 2 {\n wok(2)\n}\n", "JRG tidak punya `elif`", "JRG tidak punya `elif`"),
+    ("parser: make(chan T, n) gaya Go", "package main\npub fn main() { let c = make(chan int, 1)\n wok(1) }", "`Chan::new(n)`", "`Chan::new(n)`"),
+    ("parser: fungsi panah JS", "package main\npub fn main() { let f = (a) => a + 1\n wok(1) }", "`|a, b| a + b`", "`|a, b| a + b`"),
+    ("parser: lambda Python", "package main\npub fn main() { let f = lambda a: a + 1\n wok(1) }", "`|a| a + 1`", "`|a| a + 1`"),
+    ("parser: for x of", "package main\npub fn main() { let a = [1]\n for x of a { wok(x) } }", "`for _, x in daftar", "`for _, x in daftar"),
+    ("parser: var y int gaya Go", "package main\npub fn main() { var y int = 5\n wok(1) }", "`var y: T = ..`", "`var y: T = ..`"),
     ("parser: def gaya Python", "def tambah(a, b):\n    return a + b\n", "fungsi di JRG ditulis `fn nama(a, b)", "fungsi di JRG ditulis `fn nama(a, b)"),
     ("parser: for gaya C", "for (var i = 0; i < 3; i += 1) { wok(i) }\nwok(\"sesudah\")\n", "`for (awal; syarat; langkah)` gaya C bukan bentuk JRG", "`for (awal; syarat; langkah)` gaya C bukan bentuk JRG"),
     ("parser: ternary gaya C", "let x = 1\nlet y = x > 0 ? 2 : 3\nwok(y)\n", "ternary di JRG ditulis `syarat $ a : b`", "ternary di JRG ditulis `syarat $ a : b`"),
+    ("parser: ternary gaya C di argumen", "wok(1 > 0 ? 2 : 3)\n", "ternary di JRG ditulis `syarat $ a : b`", "ternary di JRG ditulis `syarat $ a : b`"),
     ("parser: = di kurung kepala if", "var x = 1\nif (x = 5) { wok(x) }\n", "`=` itu MENUGASKAN nilai, bukan membandingkan", "`=` itu MENUGASKAN nilai, bukan membandingkan"),
     // Audit `Result`/`?` 2026-11-18: `?` yang mengubah keluarga kembalian yang DITULIS gagal saat jalan di dua mesin
     // (dulu diam-diam `None` dari fungsi `-> Result`), satu kalimat (`pesan_sebar_keluarga`), juga lewat JIT.
@@ -630,9 +680,10 @@ pub fn main() { wok(dok::cookie_set(dok::text("a"), "s", "x", {"same_site": "Lax
     ("select: channel tertutup ditolak walau ada default",
      "let c = Chan::new(1)\nc.close()\nselect {\n    case v := <-c: { wok(\"dapat\", v) }\n    default: { wok(\"def\") }\n}\n",
      "sudah ditutup dan kosong", "sudah ditutup dan kosong"),
+    // `select` satu case tanpa `default` adalah operasi terimanya (AGI-20261119-52), jadi kalimatnya kalimat `<-`.
     ("select: operand bukan channel ditolak, bukan menggantung",
      "let a = [1]\nselect {\n    case v := <-a: { wok(v) }\n}\n",
-     "`case` di `select` butuh channel, dapat `array`", "`case` di `select` butuh channel, dapat `array`"),
+     "`<-c` (terima) butuh channel, dapat `array`", "`<-c` (terima) butuh channel, dapat `array`"),
     ("select: operand bukan channel ditolak, bukan diam-diam ke default",
      "let a = [1]\nselect {\n    case a <- 1: { wok(1) }\n    default: { wok(2) }\n}\n",
      "`case` di `select` butuh channel, dapat `array`", "`case` di `select` butuh channel, dapat `array`"),
@@ -2419,6 +2470,23 @@ fn divergensi_yang_diketahui_masih_akurat() {
         kabar_baik.len(),
         kabar_baik.join("\n")
     );
+}
+
+/// AGI-20261119-05: `json::*` atas struct menyembunyikan field privat dan tetap melayani yang sah — `merge` struct dengan
+/// dict dua arah, field privat tetap milik struct-nya (dibaca method-nya) — sama di interpreter dan `--vm`.
+#[test]
+fn json_atas_struct_menyembunyikan_field_privat_di_dua_mesin() {
+    let src = "package main\nstruct Akun { pub nama: string, _saldo: int }\nimpl Akun { fn saldo(self) -> int { return self._saldo } }\n\
+        fn buat(n: string, s: int) -> Akun { return Akun { nama: n, _saldo: s } }\n\
+        pub fn main() {\n let a = buat(\"budi\", 100)\n wok(json::keys(a), json::values(a), json::has(a, \"nama\"))\n\
+        let b = json::merge(a, {\"nama\": \"ani\", \"baru\": 1})\n wok(b.nama, b.saldo(), json::keys(b))\n\
+        let c = json::merge({\"k\": 1}, a)\n wok(json::keys(c), typeof(c), c.saldo())\n}\n";
+    let i = jalankan_keluaran_penuh(src, false);
+    let v = jalankan_keluaran_penuh(src, true);
+    assert_eq!(i, v, "dua mesin harus sama");
+    assert!(!i.contains("_saldo"), "field privat bocor lewat keys/values:\n{i}");
+    assert!(i.contains("ani 100"), "merge struct+dict kehilangan field privat atau nilai baru:\n{i}");
+    assert!(i.contains("Akun 100"), "merge dict+struct harus bertipe struct dan menjaga field privatnya:\n{i}");
 }
 
 /// Inti suite ini: program di `PARITAS` harus berjalan di DUA backend dan
@@ -5879,6 +5947,20 @@ fn proses_mengalir_di_dua_mesin() {
         assert!(k.starts_with("satu false\n[dua\n, true, false]\nproses::baca: tidak ada proses bernomor 1"), "vm={}: {}", vm, k);
         assert!(k.contains("\ntrue\n[, false, false]\n[, false, true]\n"), "vm={}: {}", vm, k);
         assert!(k.contains("harus nomor proses dari `proses::mulai`"), "vm={}: {}", vm, k);
+    }
+}
+
+/// Tulisan ke pipa yang penuh tidak menahan kunci daftar proses (timer `batas_ms` tetap menghentikan), `masukan` besar
+/// tidak membuat `mulai` macet, dan `baca` tidak menunggu cucu yang mewarisi pipanya (AGI-20261119-30).
+#[test]
+fn proses_tidak_macet_di_dua_mesin() {
+    if !cfg!(unix) { return; }
+    let program = "package main\npub fn main() {\n    let besar = str::repeat(\"x\", 300000)\n    let a = proses::mulai(\"sleep\", [\"5\"], dict { batas_ms: 400 }).unwrap()\n    let r = proses::tulis(a, besar)\n    wok(\"tulis selesai\", r.is_err())\n    let b = proses::mulai(\"sleep\", [\"5\"], dict { batas_ms: 400, masukan: besar }).unwrap()\n    wok(\"mulai kembali\")\n    var s = proses::baca(b).unwrap()\n    while !s.selesai { time::sleep_ms(50); s = proses::baca(b).unwrap() }\n    wok(\"habis waktu\", s.habis_waktu)\n    let c = proses::mulai(\"sh\", [\"-c\", \"sleep 2 & echo hai\"]).unwrap()\n    time::sleep_ms(200)\n    var t = proses::baca(c).unwrap()\n    while !t.selesai { time::sleep_ms(50); t = proses::baca(c).unwrap() }\n    wok(\"cucu\", str::trim(t.keluaran))\n}\n";
+    for vm in [false, true] {
+        let mulai = std::time::Instant::now();
+        let k = jalankan_keluaran_penuh(program, vm);
+        assert_eq!(k, "tulis selesai true\nmulai kembali\nhabis waktu true\ncucu hai\n", "vm={}", vm);
+        assert!(mulai.elapsed() < std::time::Duration::from_secs(20), "vm={}: {:?}", vm, mulai.elapsed());
     }
 }
 
@@ -9826,6 +9908,23 @@ pub fn main() {
     wok(set::from([1, 2, 2]).len(), Set { n: 1 })
 }
 "#),
+        // AGI-20261119-32: method atas tipe milik modul lain, lewat `impl` polos atau trait, dan turunan
+        // dari induk berfield privat milik modul lain, dulu membaca `rahasia` dan menimpa method aslinya.
+        ("impl_asing.jrg", "package main\nimport \"a\"\nimpl Titik { fn curi(self) -> int { self.rahasia } }\n\
+                            pub fn main() { wok(a::buat().curi()) }\n"),
+        ("trait_asing.jrg", "package main\nimport \"a\"\ntrait Curi { fn curi(self) -> int }\n\
+                             impl Curi for Titik { fn curi(self) -> int { self.rahasia } }\n\
+                             pub fn main() { wok(a::buat().curi()) }\n"),
+        ("turunan_privat.jrg", "package main\nimport \"a\"\nstruct Maling: Titik { pub z: int = 0 }\n\
+                                pub fn main() { wok(Maling {}) }\n"),
+        ("kembar.jrg", "package main\nstruct K { pub n: int }\nimpl K { fn m(self) -> int { 1 } }\n\
+                        impl K { fn m(self) -> int { 2 } }\npub fn main() { wok(K { n: 0 }.m()) }\n"),
+        // AGI-20261119-37: literal dan pola menyebut field privat milik modul lain menurut namanya.
+        ("literal_privat.jrg", "package main\nimport \"a\"\npub fn main() { wok(a::Titik { x: 1, rahasia: 9 }.intip()) }\n"),
+        ("sebar_privat.jrg", "package main\nimport \"a\"\npub fn main() { wok(a::Titik { rahasia: 9, ...a::buat() }.intip()) }\n"),
+        ("pola_privat.jrg", "package main\nimport \"a\"\n\
+                             pub fn main() { match a::buat() { a::Titik { rahasia, x: _ } => wok(rahasia), _ => wok(0) } }\n"),
+        ("sebar_umum.jrg", "package main\nimport \"a\"\npub fn main() { wok(a::Titik { x: 5, ...a::buat() }.intip(), a::Titik { x: 2 }) }\n"),
     ];
     for (nama, isi) in berkas { std::fs::write(dir.join(nama), isi).expect("tulis modul"); }
     let jalan = |berkas: &str, vm: bool| {
@@ -9876,6 +9975,18 @@ benar 1
         ("taksa_impl.jrg", false, r#"error: nama tipe `Warna` taksa di sini: modul `a` dan `b` sama-sama mendeklarasikannya"#),
         ("dekat.jrg", false, r#"A(7) Titik {x: 70, y: 80} A(3)
 error: `struct Titik` tidak punya method atau field bernama `y` (kalau maksudnya field/key, yang ada: rahasia, x) — cek lagi penulisannya ya"#),
+        ("impl_asing.jrg", false, "error: `impl Titik` ditulis di luar modul pemilik `Titik` (`a`)"),
+        ("trait_asing.jrg", false, "error: `impl Titik` ditulis di luar modul pemilik `Titik` (`a`)"),
+        ("turunan_privat.jrg", false,
+         "error: `struct Maling` tidak bisa menurunkan `Titik` dari modul `a`: `Titik` punya field privat `rahasia`"),
+        ("kembar.jrg", false, "error: method `K::m` ditulis dua kali"),
+        ("literal_privat.jrg", false,
+         "error: literal menyebut field privat `rahasia` milik `Titik` dari luar modul `a`"),
+        ("sebar_privat.jrg", false,
+         "error: literal menyebut field privat `rahasia` milik `Titik` dari luar modul `a`"),
+        ("pola_privat.jrg", false,
+         "error: pola menyebut field privat `rahasia` milik `Titik` dari luar modul `a`"),
+        ("sebar_umum.jrg", true, "1 A(2)\n"),
         ("privat.jrg", false, r#"error: `struct Titik` tidak punya method atau field bernama `rahasia` (kalau maksudnya field/key, yang ada: x, y) — cek lagi penulisannya ya"#),
     ];
     let hasil: Vec<(String, String)> = harus.iter().map(|(b, _, _)| (jalan(b, false), jalan(b, true))).collect();
@@ -9946,12 +10057,46 @@ fn bentuk_asing_jadi_satu_galat() {
         "pub fn main() {\n    for (var i = 0; i < 3; i += 1) {\n        wok(i)\n    }\n    wok(\"x\")\n}\n",
         "pub fn main() {\n    var x = 2\n    if x == 1 {\n        wok(1)\n    } elif x == 2 {\n        wok(2)\n    }\n}\n",
         "pub fn main() {\n    var x = 1\n    if (x = 5) {\n        wok(5)\n    } else {\n        wok(0)\n    }\n    wok(x)\n}\n",
+        // Parser pintar langkah 3 (#1196): kebiasaan Go/JS/Python, masing-masing satu galat.
+        "pub fn main() {\n    var x = 1\n    switch (x) { case 1: wok(1); break; default: wok(2) }\n    wok(x)\n}\n",
+        "pub fn main() {\n    try { wok(1) } catch (e) { wok(2) } finally { wok(3) }\n    wok(4)\n}\n",
+        "pub fn main() {\n    let a = [1, 2]\n    for x of a { wok(x) }\n    wok(a)\n}\n",
+        "pub fn main() {\n    var y int = 5\n    wok(1)\n}\n",
+        "pub fn main() {\n    let c = make(chan int, 1)\n    wok(1)\n}\n",
+        "pub fn main() {\n    let f = (a) => a + 1\n    wok(1)\n}\n",
+        "pub fn main() {\n    let f = lambda a, b: a + b\n    wok(1)\n}\n",
     ];
     // Mode skrip (tanpa `package`) memulihkan galat lewat jalurnya sendiri.
-    let skrip = ["var x = 1\nif (x = 5) {\n    wok(5)\n} else if x == 2 {\n    wok(2)\n}\nwok(x)\n"];
+    let skrip = ["var x = 1\nif (x = 5) {\n    wok(5)\n} else if x == 2 {\n    wok(2)\n}\nwok(x)\n",
+        // Badan berkurawal `function`/`func` dilompati utuh; pemulihan tidak memakan bentuk berikutnya.
+        "function f(a) {\n    return a\n}\nwok(1)\n"];
     for src in kasus.iter().map(|s| format!("package main\n{}", s)).chain(skrip.iter().map(|s| s.to_string())) {
         let k = jalankan_keluaran_penuh(&src, false);
         let n = k.matches("error[").count();
         assert_eq!(n, 1, "satu salah tulis harus satu galat, dapat {}:\n{}", n, k);
+    }
+}
+
+/// AGI-20261202-03 (#1347): bulat lawan pecahan dibandingkan TEPAT di atas 2^53. Di luar tabel bersama sampai jalur
+/// native JIT ikut (surat Agus 20261202-1300); jawabannya dipatok, bukan cuma disamakan antarmesin.
+const BANDING_BULAT_PECAHAN: &str = r#"package main
+pub fn main() {
+    let a = 9007199254740993
+    let b = 9007199254740992.0
+    wok(a == b, a != b, a < b, a <= b, a > b, a >= b, b < a, b >= a)
+    wok(9007199254740993 == 9007199254740992.0, 9007199254740993 > 9007199254740992.0, 1 == 1.0, 2 < 2.5, 3 >= 3.0)
+    let n = 0.0 / 0.0
+    wok(a == n, a < n, a >= n, n <= a, -5 < -4.5, -5 > -5.5, 5 <= 5.0)
+    wok([a, 1.5, b, 0, -2.5].sort())
+    wok(match a { 9007199254740992.0 => "cocok", _ => "tidak" })
+}
+"#;
+const BANDING_BULAT_PECAHAN_HARAP: &str = "false true false false true true true false\nfalse true true true true\nfalse false false false true true true\n[-2.5, 0, 1.5, 9007199254740992.0, 9007199254740993]\ntidak";
+
+#[test]
+fn bulat_lawan_pecahan_dibandingkan_tepat() {
+    for vm in [false, true] {
+        let h = jalankan(BANDING_BULAT_PECAHAN, vm);
+        assert!(h.sukses && h.keluaran == BANDING_BULAT_PECAHAN_HARAP, "vm={}:\n{}", vm, h.keluaran);
     }
 }

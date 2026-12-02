@@ -98,14 +98,43 @@ impl Codegen {
 impl Codegen {
     /// `s.upper(1)`, `"a-b".split()`: jumlah argumen method bawaan yang salah gagal SAAT JALAN
     /// dengan kalimat acuan, sesudah penerima dan argumennya dievaluasi — dulu yang lebih dibuang.
+    /// `Option`/`Result` dari BENTUK ekspresinya: konstruktor, atau `if` yang cabang pertamanya berekor konstruktor.
+    fn keluarga_bentuk(e: &Expr) -> Option<&'static str> {
+        match e {
+            Expr::Call { func, .. } => match &**func {
+                Expr::Ident(n, _) if n == "Some" => Some("Option"),
+                Expr::Ident(n, _) if n == "Ok" || n == "Err" => Some("Result"),
+                _ => None,
+            },
+            Expr::Ident(n, _) if n == "None" => Some("Option"),
+            Expr::If(i) => i.then.tail.as_deref().and_then(Self::keluarga_bentuk),
+            _ => None,
+        }
+    }
+
     pub(crate) fn jumlah_arg_metode_salah(&mut self, obj: &Expr, method: &str, args: &[Expr], expected: Option<&JrgType>, span: Span)
         -> Option<Result<Val, String>> {
         use crate::interpreter::{pesan_arg_metode_skalar, pesan_jumlah_arg_metode};
         let n = args.len();
-        let pesan = if matches!(obj, Expr::Array { .. } | Expr::ArrayRepeat { .. }) {
-            pesan_jumlah_arg_metode("arr", method, n)
+        let tipe = self.peek_expr_type(obj);
+        // Keluarga penerima yang punya method HOF: kalimat HOF acuan (`map`, `fold`, …), kurang maupun lebih.
+        let keluarga_hof = if matches!(obj, Expr::Array { .. } | Expr::ArrayRepeat { .. }) { Some("arr") }
+            else if let Some(kel) = Self::keluarga_bentuk(obj) { Some(kel) }
+            else { match &tipe {
+                Some(JrgType::Array(..) | JrgType::Slice(_)) => Some("arr"),
+                Some(JrgType::Enum(e)) if e.starts_with("Option$") => Some("Option"),
+                Some(JrgType::Enum(e)) if e.starts_with("Result$") => Some("Result"),
+                _ => None,
+            } };
+        let hof = keluarga_hof.and_then(|_| crate::interpreter::bentuk_hof_method(method))
+            .filter(|(k, _)| *k != n).map(|_| crate::interpreter::pesan_hof_method_argumen(method, n));
+        let pesan = if let Some(p) = hof { p } else if matches!(obj, Expr::Array { .. } | Expr::ArrayRepeat { .. }) {
+            pesan_jumlah_arg_metode("arr", method, n)?
+        } else if let Some(kel) = Self::keluarga_bentuk(obj) {
+            // Penerima yang tipenya belum bisa diintip (`Some(5)`, `if .. { Some(5) } else { None }`) — AGI-20261120-08.
+            pesan_jumlah_arg_metode(kel, method, n)?
         } else {
-            match self.peek_expr_type(obj)? {
+            match tipe? {
                 JrgType::Str => pesan_jumlah_arg_metode("str", method, n),
                 JrgType::Array(..) | JrgType::Slice(_) => pesan_jumlah_arg_metode("arr", method, n),
                 t if t.is_float() => pesan_arg_metode_skalar("float", method, n),
@@ -116,8 +145,8 @@ impl Codegen {
                 JrgType::Enum(e) if e.starts_with("Option$") => pesan_jumlah_arg_metode("Option", method, n),
                 JrgType::Enum(e) if e.starts_with("Result$") => pesan_jumlah_arg_metode("Result", method, n),
                 _ => None,
-            }
-        }?;
+            }?
+        };
         self.penerima_lapis += 1;
         let nomor = self.penerima_lapis;
         let mut stmts: Vec<Stmt> = std::iter::once(obj).chain(args.iter()).enumerate().map(|(i, e)| Stmt::Let(LetStmt {

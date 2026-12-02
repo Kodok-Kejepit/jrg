@@ -4609,3 +4609,979 @@ fn jir_struct_disisipkan_sama_dengan_vm() {
         assert_eq!((v.sukses, &v.stdout, &v.stderr), (j.sukses, &j.stdout, &j.stderr), "{env:?}");
     }
 }
+
+/// Langkah 108: struct berbayangan — dibawa antar putaran loop, diteruskan dan dikembalikan method yang disisipkan,
+/// dibaca per field tanpa dibangun; ditulis/dibaca utuh/dikembalikan dari dua percabangan mewujudkannya; nilai yang
+/// jenis fieldnya berubah tengah jalan menggagalkan penjaga tepi masuk (deopt), jawabannya tetap sama dengan VM.
+const JIR_STRUCT_BAYANG: &str = r#"package main
+struct P { pub x: f64, pub y: f64, pub n: int }
+struct Q { pub a: int, pub b: f64 }
+impl P {
+    fn maju(self, d: f64) -> P { return P { x: self.x + d, y: self.y * 0.5 + self.x, n: self.n + 1 } }
+    fn energi(self) -> f64 { return self.x * self.x + self.y }
+}
+fn gabung(a: P, b: P) -> f64 { return a.x + b.y + (a.n + b.n) as f64 }
+fn pilih(c: bool, a: f64) -> P {
+    if c { return P { x: a, y: 0.0, n: 1 } }
+    return P { x: 0.0, y: a, n: 2 }
+}
+pub fn main() {
+    var t: f64 = 0.0
+    for r in 0..40 {
+        var p: P = P { x: r as f64, y: 1.0, n: r }
+        for s in 0..300 {
+            p = p.maju(0.01)
+            if s % 97 == 0 { p.x = p.x + 1.0 }
+        }
+        let q = p.maju(0.5)
+        let w = pilih(r % 2 == 0, t * 0.001)
+        t = t + gabung(p, q) + p.energi() + q.x + w.x + w.y
+        if r % 13 == 0 { wok(p.x, p.n, w.n) }
+    }
+    var z: Q = Q { a: 1, b: 2.0 }
+    for i in 0..700 {
+        z = Q { a: z.a + 1, b: z.b * 1.0001 }
+        if i == 350 { z.b = 7 }
+    }
+    wok(t, z.a, z.b)
+}
+"#;
+
+#[test]
+fn jir_struct_bayangan_sama_dengan_vm() {
+    let v = jalankan(JIR_STRUCT_BAYANG, &["--vm"], &[]);
+    assert!(v.sukses, "{}{}", v.stdout, v.stderr);
+    for env in [&[JIR][..], &[JIR, STRES][..], &[JIR, STRES, ACAK][..], &[JIR, ACAK][..], &[][..]] {
+        let j = jalankan(JIR_STRUCT_BAYANG, &["--jit"], env);
+        assert_eq!((v.sukses, &v.stdout, &v.stderr), (j.sukses, &j.stdout, &j.stderr), "{env:?}");
+    }
+}
+
+#[test]
+fn spawn_di_closure_menangkap_upvalue() {
+    // AGI-20261120-18 bagian 2: `spawn` di closure dulu kehilangan tangkapan closure-nya di `--vm`/`--jit`.
+    let src = "fn main() {\n  let x = 42\n  let ch = Chan::new(2)\n  let f = || {\n    spawn {\n      ch <- x\n    }\n  }\n  f()\n  let g = || { let y = x + 1\n    spawn |ch, y| { ch <- y } }\n  g()\n  wok(<-ch + <-ch)\n}\n";
+    for x in [&["--vm"][..], &["--jit"][..]] {
+        let h = jalankan(src, x, &[]);
+        assert!(h.sukses && h.stdout == "85", "{x:?}: {:?} {}", h.stdout, h.stderr);
+    }
+    sama_dengan_interpreter(src);
+}
+
+#[test]
+fn pola_or_tidak_meledak() {
+    // AGI-20261120-18 bagian 1: `1|2` yang tidak mengikat nama dulu ikut dikalikan (2^N alternatif).
+    let satu = "1 | 2, ".repeat(20);
+    let src = format!("fn main() {{\n  let t = ({}Some(7))\n  match t {{\n    ({}Some(x) | Ok(x)) => wok(x),\n    _ => wok(0),\n  }}\n}}\n", "1, ".repeat(20), satu);
+    let h = jalankan(&src, &["--vm"], &[]);
+    assert!(h.sukses && h.stdout == "7", "{:?} {}", h.stdout, h.stderr);
+    sama_dengan_interpreter(&src);
+    // Yang benar-benar mengikat dibatasi, dengan kalimat yang menyebut sebabnya.
+    let ikat: Vec<String> = (0..13).map(|i| format!("Some(a{i}) | Ok(a{i})")).collect();
+    let isi: Vec<String> = (0..13).map(|_| "Some(1)".to_string()).collect();
+    let src = format!("fn main() {{\n  match ({}) {{\n    ({}) => wok(a0),\n    _ => wok(0),\n  }}\n}}\n", isi.join(", "), ikat.join(", "));
+    let h = jalankan(&src, &["--vm"], &[("JRG_BAHASA", "id")]);
+    assert!(!h.sukses && h.stderr.contains("4096 alternatif"), "{:?} {}", h.stdout, h.stderr);
+}
+
+#[test]
+fn deklarasi_ganda_reverse_teks_dan_make_chan() {
+    // AGI-20261119-53: nilai `:=` sebelumnya tidak dihitung temp; `s = s.reverse()` atas teks; kapasitas `make_chan`.
+    let src = "fn main() {\n  a, b := \"A\", (match \"B\" { \"B\" => \"b\", \"A\" => \"bocor\", _ => \"x\" })\n  e, f := 111, (match (222, 333) { (x, y) => x + y, _ => -1 })\n  wok(a, b, e, f)\n  var s = \"halo\"\n  s = s.reverse()\n  wok(s)\n  wok(make_chan(int, 3).cap())\n}\n";
+    for x in [&["--vm"][..], &["--jit"][..]] {
+        let h = jalankan(src, x, &[]);
+        assert!(h.sukses && h.stdout == "A b 111 555\nolah\n3", "{x:?}: {:?} {}", h.stdout, h.stderr);
+    }
+    sama_dengan_interpreter(src);
+    for cap in ["-3", "2.5"] {
+        let src = format!("fn main() {{\n  wok(1)\n  let c = make_chan(int, {cap})\n  wok(c.cap())\n}}\n");
+        let i = jalankan(&src, &[], &[]);
+        assert!(!i.sukses && i.stderr.contains("kapasitas"), "{}", i.stderr);
+        let v = jalankan(&src, &["--vm"], &[]);
+        assert_eq!((i.sukses, &i.stdout, &i.stderr), (v.sukses, &v.stdout, &v.stderr));
+    }
+}
+
+#[test]
+fn parameter_di_atas_255_ditolak_vm() {
+    // AGI-20261119-36: `as u8` memotong 256 jadi 0, `f()` lolos dan `p0` berbagi slot dengan lokal.
+    let p: Vec<String> = (0..256).map(|i| format!("p{i}")).collect();
+    let src = format!("fn f({}) {{\n  let x = 777\n  return p0\n}}\nfn main() {{\n  wok(f())\n}}\n", p.join(", "));
+    let h = jalankan(&src, &["--vm"], &[("JRG_BAHASA", "id")]);
+    assert!(!h.sukses && h.stderr.contains("256 parameter") && !h.stdout.contains("777"), "{:?} {}", h.stdout, h.stderr);
+}
+
+/// Varian bertuple `n` elemen (yang terakhir pecahan) dan struct `n` field dibangun di loop panas lalu dibaca utuh.
+fn bayangan_besar(n: usize) -> String {
+    let tipe: Vec<&str> = (0..n).map(|k| if k + 1 == n { "float" } else { "int" }).collect();
+    let isi: Vec<String> = (0..n).map(|k| if k + 1 == n { "3.5".to_string() } else { format!("{}", k * 11 + 1) }).collect();
+    let field: Vec<String> = (0..n.min(16)).map(|k| format!("f{k}: int")).collect();
+    let fisi: Vec<String> = (0..n.min(16)).map(|k| format!("f{k}: k + {k}")).collect();
+    format!("enum E {{ T(({})), K }}\nstruct S {{ {} }}\nfn buat(k: int) -> E {{\n  if k < 0 {{ return E::K }}\n  return E::T(({}))\n}}\nfn st(k: int) -> S {{ return S {{ {} }} }}\nfn main() {{\n  var r = E::K\n  var s = st(0)\n  for _, i in range(40) {{ r = buat(i)\n    s = st(i) }}\n  match r {{\n    E::T(t) => wok(t),\n    _ => wok(\"tidak\"),\n  }}\n  wok(typeof(r), s)\n}}\n",
+        tipe.join(", "), field.join(", "), isi.join(", "), fisi.join(", "))
+}
+
+#[test]
+fn bayangan_payload_besar_tidak_membaca_lewat_slot() {
+    // AGI-20261119-34: slot wujud 64 byte (8 isi) dibaca sebanyak payload/field-nya; bit 63 = penanda tuple.
+    for n in [9, 12, 16, 17, 64, 65] {
+        sama_dengan_interpreter(&bayangan_besar(n));
+    }
+}
+
+#[test]
+fn tembolok_pola_memeriksa_panjang_payload() {
+    // AGI-20261119-14: kunci tembolok `SitusPola` cuma nama varian + ada payload; panjang tuple lain dijawab dari tembolok.
+    let src = "fn cek(x) {\n  match x {\n    Option::Some(a, b) => return a + b,\n    _ => return -1,\n  }\n}\nfn main() {\n  var i = 0\n  while i < 200 {\n    let _ = cek(Option::Some((1, 2)))\n    i = i + 1\n  }\n  wok(tangkap(|| cek(Option::Some((10, 20, 30)))).is_err())\n  wok(tangkap(|| cek(Option::Some(99))).is_err())\n  wok(cek(Option::Some((4, 5))))\n}\n";
+    let h = jalankan(src, &["--jit"], &[]);
+    assert!(h.sukses && h.stdout == "true\ntrue\n9", "{:?} {}", h.stdout, h.stderr);
+    sama_dengan_interpreter(src);
+}
+
+#[test]
+fn deopt_di_sisipan_bertingkat() {
+    // AGI-20261119-46: `leaf` disisipkan ke `mid`, `mid` ke `outer`; deopt di `leaf` dulu melompati bingkai `mid`.
+    let src = "fn leaf(x: int, y: int, f: float) -> int {\n  let z = y + 1\n  if f > 0.0 { return z + x }\n  return 0\n}\nfn mid(a: int, b: int, f: float) -> int {\n  return leaf(a, b, f) + 555555\n}\nfn outer(a: int, b: int, f: float) -> int {\n  return mid(a, b, f) + 1000000\n}\nfn main() {\n  var i = 0\n  while i < 300 { let _ = outer(10, 2, 1.5)\n    i = i + 1 }\n  wok(outer(10, 9223372036854775807, 1.5))\n  wok(outer(1, 2, -1.0))\n}\n";
+    let h = jalankan(src, &["--jit"], &[]);
+    assert!(h.sukses && h.stdout == "9223372036856331373\n1555555", "{:?} {}", h.stdout, h.stderr);
+    sama_dengan_interpreter(src);
+}
+
+#[test]
+fn pembanding_tidak_menggantung_atas_penyimpanan_bersama() {
+    // AGI-20261119-35: `==`/`<`/`arr::sort` memegang kunci dua sisi selama elemen dibandingkan. `b = [a]` berbagi
+    // penyimpanan dengan `a`, jadi `a` dikunci dua kali di satu thread; `a == b` dan `b == a` di dua goroutine AB–BA.
+    let kasus = [
+        "fn main() {\n  let inner = [1]\n  let a = [inner]\n  let b = [a]\n  wok(a == b, b == b, a != b)\n}\n",
+        "fn main() {\n  let inner = [1]\n  var a = dict {}\n  a[\"k\"] = inner\n  var b = dict {}\n  b[\"k\"] = a\n  wok(a == b, b == b)\n}\n",
+        "fn main() {\n  let inner = [1]\n  let a = [inner]\n  let b = [a]\n  wok(1)\n  wok(a < b)\n}\n",
+        "fn main() {\n  let inner = [1]\n  let a = [inner]\n  let b = [a]\n  wok(1)\n  wok(arr::sort([a, b]))\n}\n",
+        "fn main() {\n  let a = [[1], [2]]\n  let b = [a[0], a[1], [3]]\n  wok(a < b, arr::sort([b, a]), arr::max([a, b]) == b)\n}\n",
+        "fn main() {\n  let a = arr::fill(1, 500)\n  let b = arr::fill(1, 500)\n  let done = Chan::new(2)\n  go { var i = 0; while i < 500 { let _ = (a == b); i += 1 }; done.send(1) }\n  go { var i = 0; while i < 500 { let _ = (b == a); i += 1 }; done.send(2) }\n  wok(done.recv() + done.recv())\n}\n",
+    ];
+    for src in kasus {
+        let dir = bersama::dir_unik("jrg-jit-kunci");
+        std::fs::create_dir_all(&dir).expect("bikin dir sementara");
+        let file = dir.join("uji.jrg");
+        std::fs::write(&file, src).expect("tulis sumber");
+        let jalan = |x: &[&str]| {
+            let o = Command::new("timeout").arg("60").arg(jrgc()).arg(&file).args(x).env("JRG_SOPAN", "1")
+                .stdin(std::process::Stdio::null()).output().expect("jalankan jrgc");
+            (o.status.code(), String::from_utf8_lossy(&o.stdout).into_owned(),
+                String::from_utf8_lossy(&o.stderr).replace(&file.display().to_string(), "<uji>"))
+        };
+        let acuan = jalan(&[]);
+        assert_ne!(acuan.0, Some(124), "interpreter menggantung:\n{src}");
+        for x in [&["--vm"][..], &["--jit"][..]] {
+            let h = jalan(x);
+            assert_ne!(h.0, Some(124), "{x:?} menggantung (kebuntuan kunci):\n{src}");
+            assert_eq!(h, acuan, "{x:?} beda dengan interpreter:\n{src}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+const JIR_TEKS: &str = r#"package main
+fn fnv(h: uint, s: str) -> uint {
+    var acc: uint = h
+    for i in 0..len(s) {
+        acc = math::wrap_mul(acc ^ (str::char_at(s, i) as uint), 1099511628211)
+    }
+    return acc
+}
+fn mundur(s: str) -> int {
+    var n = 0
+    var i = len(s) - 1
+    while i >= 0 {
+        n = n * 31 % 1000003 + (str::char_at(s, i) as int)
+        i = i - 1
+    }
+    return n
+}
+fn ubah(s: str) -> int {
+    var t = s
+    var n = 0
+    for i in 0..len(s) {
+        n = n + (str::char_at(t, i) as int)
+        t = t + "é"
+        if i % 3 == 0 { t = str::reverse(t) }
+        n = n + (str::char_at(t, i) as int)
+    }
+    return n
+}
+pub fn main() {
+    var hash: uint = 1469598103934665603
+    let daftar = ["abcdefghijklmnopqrst", "héllo wörld ☃ 𝔘 çà", "", "x", "ééé abc", "abcdefghij☃"]
+    for r in 0..3000 {
+        let s = daftar[r % 6]
+        hash = fnv(hash, s)
+        let base = "item-" + str(r % 97) + ":" + str(r - 1500) + "|" + s
+        hash = fnv(hash, str::reverse(base))
+        hash = math::wrap_add(hash, mundur(base) as uint)
+        hash = math::wrap_add(hash, ubah(s) as uint)
+    }
+    wok(hash)
+    var k = 7
+    let t = k + str(3)
+    wok(t, "a" + str(-5), str(1) + "x")
+    wok(str::char_at("ab☃", -1), mundur("☃a"))
+    wok(str::char_at(daftar[1], 40))
+}
+"#;
+
+#[test]
+fn jir_teks_sama_dengan_vm() {
+    // Memo `char_at` per teks lokal, `+` atas teks tanpa operand kanan dibangun, callee 128 bit disisipkan.
+    let v = jalankan(JIR_TEKS, &["--vm"], &[]);
+    assert!(!v.sukses && v.stderr.contains("char_at"), "{}{}", v.stdout, v.stderr);
+    for env in [&[JIR][..], &[JIR, STRES][..], &[JIR, STRES, ACAK][..], &[JIR, ACAK][..], &[][..]] {
+        let j = jalankan(JIR_TEKS, &["--jit"], env);
+        assert_eq!((v.sukses, &v.stdout, &v.stderr), (j.sukses, &j.stdout, &j.stderr), "{env:?}");
+    }
+    sama_dengan_interpreter(JIR_TEKS);
+}
+
+const JIR_SISIP_BULAT: &str = r#"package main
+fn tingkat(w: int) -> int {
+    match w % 7 {
+        0 => 0,
+        1 | 2 => 1,
+        3..=5 => 2,
+        _ => 3,
+    }
+}
+fn kali(a: int, b: int) -> int { return a * b + tingkat(a) }
+fn bagi(a: int, b: int) -> int { return a / b }
+pub fn main() {
+    var s = 0
+    var x = 1
+    for i in 0..20000 {
+        s = s + tingkat(i) + kali(i, 3)
+        x = kali(x % 1000003, 9223372036854) % 1000000007
+    }
+    wok(s, x)
+    wok(kali(4611686018427387904, 2))
+    wok(bagi(7, 0))
+}
+"#;
+
+#[test]
+fn jir_callee_bulat_disisipkan_sama_dengan_vm() {
+    // Callee bulat kecil (`Inst::Panggil`) disisipkan di JIR; luapan dan galat di dalamnya tetap seperti VM.
+    let v = jalankan(JIR_SISIP_BULAT, &["--vm"], &[]);
+    assert!(!v.sukses, "{}{}", v.stdout, v.stderr);
+    for env in [&[JIR][..], &[JIR, STRES][..], &[JIR, STRES, ACAK][..], &[JIR, ACAK][..], &[][..]] {
+        let j = jalankan(JIR_SISIP_BULAT, &["--jit"], env);
+        assert_eq!((v.sukses, &v.stdout, &v.stderr), (j.sukses, &j.stdout, &j.stderr), "{env:?}");
+    }
+    sama_dengan_interpreter(JIR_SISIP_BULAT);
+}
+
+const JIR_BAGI_KONSTANTA: &str = r#"package main
+pub fn main() {
+    var s = 0
+    var h: uint = 14695981039346656037
+    for i in -3000..3000 {
+        let x = i * 7919 - 13
+        s = s + x / 7 + x % 7 + x / -3 + x % -3 + x / 1000003 + x % 1000 + x / 2 + x % 2 + x / -9223372036854775807
+        h = math::wrap_mul(h, 1099511628211)
+        s = s + ((h >> 33) % 1000) as int + ((h >> 1) / 3) as int % 5
+    }
+    wok(s)
+    // Pembagi saat jalan: pangkat dua (topeng dan geser) dan bukan.
+    var t = 0
+    for _, d in [64, 1, 2, 1024, 7, 4611686018427387904, -8, 3] {
+        for i in -2000..2000 { let x = i * 104729 - 17
+            t = t + x % d + x / d }
+    }
+    wok(t)
+    let m = -9223372036854775807 - 1
+    wok(m / 7, m % 7, m / -2, m % 1000, 9223372036854775807 / 10, 9223372036854775807 % 10)
+}
+"#;
+
+#[test]
+fn jir_bagi_konstanta_sama_dengan_vm() {
+    // Pembagian dan sisa oleh konstanta lewat angka ajaib (64 bit dan 128 bit yang muat), bilangan dan pembagi negatif.
+    let v = jalankan(JIR_BAGI_KONSTANTA, &["--vm"], &[]);
+    assert!(v.sukses, "{}{}", v.stdout, v.stderr);
+    for env in [&[JIR][..], &[JIR, STRES][..], &[JIR, STRES, ACAK][..], &[][..]] {
+        let j = jalankan(JIR_BAGI_KONSTANTA, &["--jit"], env);
+        assert_eq!((v.sukses, &v.stdout, &v.stderr), (j.sukses, &j.stdout, &j.stderr), "{env:?}");
+    }
+    sama_dengan_interpreter(JIR_BAGI_KONSTANTA);
+}
+
+const JIR_PILIH: &str = r#"package main
+enum Op { Push(int), AddK(int), Xor, Range(int, int) }
+fn exec(o: Op, acc: int) -> int {
+    match o {
+        Op::Push(k) => k,
+        Op::AddK(k) => acc + k,
+        Op::Xor => acc ^ 1431655765,
+        Op::Range(lo, hi) => {
+            var out: int = acc
+            if (acc < lo) { out = lo }
+            if (acc > hi) { out = hi }
+            return out
+        }
+    }
+}
+fn tingkat(w: int) -> int {
+    match w % 7 {
+        0 => 0,
+        1 | 2 => 1,
+        3..=5 => 2,
+        _ => 3,
+    }
+}
+fn skala(x: int) -> f64 {
+    if x > 10 { return 1.5 } else if x < -10 { return -2.25 }
+    return 0.5
+}
+pub fn main() {
+    var s = 0
+    var f = 0.0
+    var seed = 12345
+    for i in 0..30000 {
+        seed = (seed * 1103515245 + 12345) % 2147483648
+        let w = seed % 1000 - 500
+        s = s + tingkat(w) + (w > 0 $ 3 : -1) + (match w % 3 { 0 => w, 1 => -w, _ => 7 })
+        f = f + skala(w % 25)
+        var op: Op = Op::Xor
+        if (i % 4 == 0) { op = Op::Push(i % 97) } else if (i % 4 == 1) { op = Op::AddK(w) } else if (i % 4 == 2) { op = Op::Range(-100, 100) }
+        s = (exec(op, s) + tingkat(s)) % 1000003
+    }
+    wok(s, f)
+    // Pemilihan anak heap: `child + 1` yang sama sudah dihitung (dan dijaga) sebelum cabangnya.
+    var data: [64]int
+    for r in 0..300 {
+        for i in 0..64 { seed = (seed * 1103515245 + 12345) % 2147483648
+            data[i] = seed % 1000 - 500 }
+        var end: int = 63
+        while (end > 0) {
+            var root: int = 0
+            loop {
+                var child: int = root * 2 + 1
+                if (child > end) { break }
+                if (child + 1 <= end) { if (data[child] < data[child + 1]) { child = child + 1 } }
+                if (data[root] < data[child]) { let t = data[root]
+                    data[root] = data[child]
+                    data[child] = t
+                    root = child } else { break }
+            }
+            end = end - 1
+        }
+        s = (s + data[0] * 3 + data[17] - data[63]) % 1000003
+    }
+    wok(s)
+}
+"#;
+
+#[test]
+fn jir_cabang_jadi_pilih_sama_dengan_vm() {
+    // Cabang kecil yang murni jadi `Pilih` (`jir::pilih`): bilangan negatif, pecahan, rantai `match` bersarang.
+    let v = jalankan(JIR_PILIH, &["--vm"], &[]);
+    assert!(v.sukses, "{}{}", v.stdout, v.stderr);
+    for env in [&[JIR][..], &[JIR, STRES][..], &[JIR, STRES, ACAK][..], &[][..]] {
+        let j = jalankan(JIR_PILIH, &["--jit"], env);
+        assert_eq!((v.sukses, &v.stdout, &v.stderr), (j.sukses, &j.stdout, &j.stderr), "{env:?}");
+    }
+    sama_dengan_interpreter(JIR_PILIH);
+    // Lintasan `pilih` tidak boleh membuat unit jatuh ke penurun lama (dulu `main` ditolak pemeriksa diam-diam).
+    let unit = |env: &[(&str, &str)]| {
+        let h = jalankan(JIR_PILIH, &["--jit"], env);
+        h.stderr.lines().find(|b| b.starts_with("[jit] jir:")).map(str::to_string)
+    };
+    let log = ("JRG_JIT_LOG", "ringkas");
+    assert_eq!(unit(&[log]), unit(&[log, ("JRG_JIT_PILIH", "mati")]));
+}
+
+const JIR_BAWAAN_SUMBER: &str = r#"package main
+pub fn main() {
+    var s = "item-a-b"
+    let f = || { s = s + "!" }
+    var n = 0
+    for i in 0..3000 {
+        let base = "x-" + str(i % 97)
+        let u = str::upper(base)
+        let r = str::replace(u, "-", "_")
+        n = n + len(r) + len(str::reverse(base)) + len(str::upper(s))
+        if i % 1000 == 0 { f() }
+    }
+    wok(n, s, str::replace(s, "-", "+"))
+    let t = "abc"
+    wok(str::repeat(t, 2))
+    wok(str::repeat(t, -1))
+}
+"#;
+
+#[test]
+fn jir_bawaan_meminjam_argumen_sama_dengan_vm() {
+    // Bawaan polos meminjam argumen dari lokal (juga sel tangkapan) dan konstanta, tanpa salinan; galatnya sama.
+    let v = jalankan(JIR_BAWAAN_SUMBER, &["--vm"], &[]);
+    assert!(!v.sukses && v.stderr.contains("repeat"), "{}{}", v.stdout, v.stderr);
+    for env in [&[JIR][..], &[JIR, STRES][..], &[JIR, STRES, ACAK][..], &[][..]] {
+        let j = jalankan(JIR_BAWAAN_SUMBER, &["--jit"], env);
+        assert_eq!((v.sukses, &v.stdout, &v.stderr), (j.sukses, &j.stdout, &j.stderr), "{env:?}");
+    }
+    sama_dengan_interpreter(JIR_BAWAAN_SUMBER);
+}
+
+const JIR_SEMPIT: &str = r#"package main
+fn putar(x0: uint, n: int) -> uint {
+    var x: uint = x0
+    for i in 0..n { x = math::wrap_add(math::wrap_mul(x, 6364136223846793005), 1442695040888963407) }
+    return x
+}
+pub fn main() {
+    var h: uint = 14695981039346656037
+    for r in 0..5000 { h = math::wrap_mul(h ^ (r as uint), 1099511628211) }
+    wok(h, (h >> 33) % 1000, (h >> 1) / 3)
+    // Nilai masuk loop di luar 0..2^64: kode yang menyempit tidak boleh dipakai.
+    var b = 170141183460469231731687303715884105727 - 7
+    var c = -170141183460469231731687303715884105728 + 9
+    for r in 0..3000 { b = b - 1
+        c = c + 1 }
+    wok(b, c)
+    wok(putar(18446744073709551615, 4000), putar(1, 4000))
+    for r in 0..50 { wok(putar(1267650600228229401496703205376 + r, 3), putar(-5 - r, 2), putar(r, 3)) }
+}
+"#;
+
+#[test]
+fn jir_param_sempit_sama_dengan_vm() {
+    // `uint` 0..2^64 yang dibawa loop sebagai 64 bit; masuk di luar rentang itu jatuh ke VM.
+    let v = jalankan(JIR_SEMPIT, &["--vm"], &[]);
+    assert!(v.sukses, "{}{}", v.stdout, v.stderr);
+    for env in [&[JIR][..], &[JIR, STRES][..], &[JIR, STRES, ACAK][..], &[][..]] {
+        let j = jalankan(JIR_SEMPIT, &["--jit"], env);
+        assert_eq!((v.sukses, &v.stdout, &v.stderr), (j.sukses, &j.stdout, &j.stderr), "{env:?}");
+    }
+    sama_dengan_interpreter(JIR_SEMPIT);
+}
+
+/// Larik berpenanda jenis isi (A4): tulisan berjenis lain, bulat di luar 64 bit, `push` lewat jalur umum, dan salinan
+/// bersama di tengah loop panas — penandanya tidak boleh membuat JIT membaca isi yang sudah berganti jenis.
+const JIR_PENANDA: &str = r#"package main
+
+fn jumlah(a) {
+    var s = 0
+    for i in 0..len(a) { s = s + a[i] }
+    return s
+}
+
+fn jumlah_f(a) {
+    var s = 0.0
+    for i in 0..len(a) { s = s + a[i] }
+    return s
+}
+
+pub fn main() {
+    // Larik bulat yang dibaca/ditulis di loop panas, lalu ditulisi pecahan di tengah jalan.
+    var a: [16]int
+    var t = 0
+    for r in 0..4000 {
+        let b = r % 16
+        a[b] = a[b] + 1
+        t = t + a[b]
+        if r == 2500 { a[3] = 0.5 }
+    }
+    wok(t, a[3], a[4])
+    // Bulat di luar 64 bit masuk lewat tulisan biasa.
+    var c: [8]int
+    var u = 0
+    for r in 0..3000 {
+        let b = r % 8
+        c[b] = c[b] + r
+        if r == 2000 { c[5] = 1180591620717411303424 }
+        if r > 2000 { u = u + 1 } else { u = u + c[b] % 7 }
+    }
+    wok(u, c[5], c[6])
+    // `push` lewat jalur umum di tengah loop, lalu bacaan lagi.
+    var d = [1, 2, 3]
+    var w = 0
+    for r in 0..3000 {
+        w = w + d[r % len(d)]
+        if r % 500 == 0 { d = arr::push(d, r) }
+    }
+    wok(w, len(d))
+    // Larik pecahan yang ditulisi bulat, lalu teks.
+    var e = [0.5, 1.5, 2.5, 3.5]
+    var z = 0.0
+    for r in 0..3000 {
+        let b = r % 4
+        e[b] = e[b] + 0.25
+        if r == 1000 { e[2] = 7 }
+        if r < 2900 { z = z + e[1] }
+    }
+    wok(z, e[2])
+    e[0] = "x"
+    wok(e[0])
+    wok(jumlah([1, 2, 3, 4]), jumlah_f([0.5, 0.25]))
+    // Larik yang dibagi: salinan tidak boleh ikut berubah.
+    var f = [1, 2, 3]
+    let g = f
+    for r in 0..3000 { f[r % 3] = f[r % 3] + 1 }
+    wok(f, g)
+}
+"#;
+
+#[test]
+fn jir_larik_berpenanda_sama_dengan_vm() {
+    let v = jalankan(JIR_PENANDA, &["--vm"], &[]);
+    assert!(v.sukses, "{}{}", v.stdout, v.stderr);
+    for env in [&[JIR][..], &[JIR, STRES][..], &[JIR, STRES, ACAK][..], &[][..]] {
+        let j = jalankan(JIR_PENANDA, &["--jit"], env);
+        assert_eq!((v.sukses, &v.stdout, &v.stderr), (j.sukses, &j.stdout, &j.stderr), "{env:?}");
+    }
+    sama_dengan_interpreter(JIR_PENANDA);
+}
+
+/// Batas bawah dari cabang (`n < c` salah, `n > c` benar): `n - k` tanpa jaga luapan cuma kalau `c - k` muat 64 bit;
+/// yang kurang satu tetap dijaga dan melebar ke 128 bit seperti VM.
+const JIR_BATAS_BAWAH: &str = r#"package main
+
+fn fib(n: int) -> int {
+    if n < 2 { return n }
+    return fib(n - 1) + fib(n - 2)
+}
+
+fn aman(n: int) -> int {
+    if n < -9223372036854775806 { return 0 }
+    return n - 2
+}
+
+fn pas(n: int) -> int {
+    if n > -9223372036854775807 { return n + -2 }
+    return 1
+}
+
+fn kurang_satu(n: int) -> int {
+    if n >= -9223372036854775807 { return n - 2 }
+    return 0
+}
+
+pub fn main() {
+    var t = 0
+    for i in 0..3000 {
+        t = t + aman(i - 1500) + pas(i) + kurang_satu(i)
+    }
+    wok(t, fib(20))
+    wok(aman(-9223372036854775806), aman(-9223372036854775807), pas(-9223372036854775806))
+    wok(kurang_satu(-9223372036854775806))
+    wok(kurang_satu(-9223372036854775807))
+}
+"#;
+
+#[test]
+fn jir_batas_bawah_sama_dengan_vm() {
+    let v = jalankan(JIR_BATAS_BAWAH, &["--vm"], &[]);
+    assert!(v.sukses, "{}{}", v.stdout, v.stderr);
+    for env in [&[JIR][..], &[JIR, STRES][..], &[JIR, STRES, ACAK][..], &[][..]] {
+        let j = jalankan(JIR_BATAS_BAWAH, &["--jit"], env);
+        assert_eq!((v.sukses, &v.stdout, &v.stderr), (j.sukses, &j.stdout, &j.stderr), "{env:?}");
+    }
+    sama_dengan_interpreter(JIR_BATAS_BAWAH);
+}
+
+/// Kasus dasar callee bulat diperiksa pemanggil (`Dasar`): mengembalikan konstanta, parameter kedua, `==`/`<=`/`<`,
+/// callee dengan dua penjaga (cuma yang pertama dipakai), dan rekursi dalam.
+const JIR_KASUS_DASAR: &str = r#"package main
+
+fn hitung(n: int, acc: int) -> int {
+    if n == 0 { return 7 }
+    return hitung(n - 1, acc + 1) + acc
+}
+
+fn ack(m: int, n: int) -> int {
+    if m == 0 { return n + 1 }
+    if n == 0 { return ack(m - 1, 1) }
+    return ack(m - 1, ack(m, n - 1))
+}
+
+fn kedua(a: int, b: int) -> int {
+    if b <= 1 { return a }
+    return kedua(a + b, b - 1) - kedua(a, b - 2)
+}
+
+fn dalam(n: int) -> int {
+    if n < 0 { return 0 }
+    return dalam(n - 1) + 1
+}
+
+pub fn main() {
+    var t = 0
+    for i in 0..200 { t = t + hitung(i % 40, i) + kedua(i, i % 15) }
+    wok(t, ack(2, 9))
+    wok(dalam(5000))
+}
+"#;
+
+#[test]
+fn jir_kasus_dasar_sama_dengan_vm() {
+    let v = jalankan(JIR_KASUS_DASAR, &["--vm"], &[]);
+    assert!(v.sukses, "{}{}", v.stdout, v.stderr);
+    for env in [&[JIR][..], &[JIR, STRES][..], &[JIR, STRES, ACAK][..], &[][..]] {
+        let j = jalankan(JIR_KASUS_DASAR, &["--jit"], env);
+        assert_eq!((v.sukses, &v.stdout, &v.stderr), (j.sukses, &j.stdout, &j.stderr), "{env:?}");
+    }
+    sama_dengan_interpreter(JIR_KASUS_DASAR);
+}
+
+/// Kursor memo `char_at` dimajukan sebaris untuk byte ASCII sesudah prefiks: maju, mundur, lompat, ujung teks,
+/// karakter 2–4 byte, teks berganti di tengah loop, dan galat di luar batas sesudahnya.
+const JIR_KURSOR_TEKS: &str = r#"package main
+
+fn maju(s: str) -> int {
+    var h = 0
+    for i in 0..len(s) { h = h * 31 % 1000003 + (str::char_at(s, i) as int) }
+    return h
+}
+
+fn mundur(s: str) -> int {
+    var h = 0
+    var i = len(s) - 1
+    while i >= 0 { h = h * 17 % 1000003 + (str::char_at(s, i) as int); i = i - 1 }
+    return h
+}
+
+fn lompat(s: str) -> int {
+    var h = 0
+    let n = len(s)
+    for i in 0..n { h = h + (str::char_at(s, (i * 7) % n) as int) + (str::char_at(s, i) as int) }
+    return h
+}
+
+fn ganti(a: str, b: str) -> int {
+    var h = 0
+    var s = a
+    for r in 0..6 {
+        for i in 0..len(s) { h = h + (str::char_at(s, i) as int) * (r + 1) }
+        s = r % 2 == 0 $ b : a
+    }
+    return h
+}
+
+pub fn main() {
+    let teks = ["héllo wörld ☃ 𝔘 çà ab", "abc", "ééé", "𝔘", "", "x☃y☃z", "plain ascii text only"]
+    var t = 0
+    for r in 0..300 {
+        for _, s in teks { t = t + maju(s) + mundur(s) + lompat(s) }
+        t = t % 1000000007
+    }
+    wok(t, ganti("aé𝔘b", "zzzz☃"))
+    wok(str::char_at("ab☃", 2), str::char_at("ab☃c", 3))
+    wok(str::char_at("é", 1))
+}
+"#;
+
+#[test]
+fn jir_kursor_teks_sama_dengan_vm() {
+    let v = jalankan(JIR_KURSOR_TEKS, &["--vm"], &[]);
+    assert!(!v.sukses, "harus gagal di baris terakhir: {}{}", v.stdout, v.stderr);
+    for env in [&[JIR][..], &[JIR, STRES][..], &[JIR, STRES, ACAK][..], &[][..]] {
+        let j = jalankan(JIR_KURSOR_TEKS, &["--jit"], env);
+        assert_eq!((v.sukses, &v.stdout, &v.stderr), (j.sukses, &j.stdout, &j.stderr), "{env:?}");
+    }
+    sama_dengan_interpreter(JIR_KURSOR_TEKS);
+}
+
+/// Bawaan cetak lewat `vm::bawaan::gabung_tampil` (bulat ditulis langsung): batas 64/128 bit, negatif, hook
+/// `to_string`, `wok_`/`sprint`/`eprint`, dan argumen kosong.
+const CETAK_LANGSUNG: &str = r#"package main
+struct T { a: int }
+impl T { fn to_string(self) -> string { return "T<" + str(self.a) + ">" } }
+pub fn main() {
+    for _, n in [0, 9, 10, 99, 100, 101, 999, 1000, -1, -10, -99, -100, 9223372036854775807, -9223372036854775807 - 1, 170141183460469231731687303715884105727, 12345678901234567] { wok(n) }
+    wok(1, "dua", 3.0, 4.5, true, nil, [1, 2], T { a: 7 }, 'x', (1, "a"))
+    wok()
+    wok_("a", 1)
+    wok_()
+    wok(sprint(1, 2, "x"))
+    eprint(-5, "e")
+}
+"#;
+
+#[test]
+fn cetak_langsung_sama_dengan_vm() {
+    let v = jalankan(CETAK_LANGSUNG, &["--vm"], &[]);
+    assert!(v.sukses, "{}{}", v.stdout, v.stderr);
+    for env in [&[JIR][..], &[JIR, STRES][..], &[][..]] {
+        let j = jalankan(CETAK_LANGSUNG, &["--jit"], env);
+        assert_eq!((v.sukses, &v.stdout, &v.stderr), (j.sukses, &j.stdout, &j.stderr), "{env:?}");
+    }
+    sama_dengan_interpreter(CETAK_LANGSUNG);
+}
+
+/// Pembagi saat jalan: jaga 0 dan -1 cuma di jalur bukan-pangkat-dua (pangkat dua positif tidak pernah 0/-1); -1
+/// atas `MIN` melebar, 0 gagal dengan kalimat VM, sesudah loop panas atas pembagi pangkat dua.
+const JIR_PEMBAGI_JALAN: &str = r#"package main
+
+fn bagi(xs, d) {
+    var t = 0
+    for _, x in xs { t = t + x % d + x / d }
+    return t
+}
+
+pub fn main() {
+    var t = 0
+    for _, d in [64, 8, 3, 1, -1, 2, -64] {
+        for i in -500..500 { t = t + i % d + i / d }
+    }
+    wok(t)
+    let m = -9223372036854775807 - 1
+    wok(bagi([m, 5, -5], -1), bagi([m, 7], 4))
+    wok(bagi([1, 2, 3], 0))
+}
+"#;
+
+#[test]
+fn jir_pembagi_saat_jalan_sama_dengan_vm() {
+    let v = jalankan(JIR_PEMBAGI_JALAN, &["--vm"], &[]);
+    assert!(!v.sukses, "harus gagal di pembagi 0: {}{}", v.stdout, v.stderr);
+    for env in [&[JIR][..], &[JIR, STRES][..], &[JIR, STRES, ACAK][..], &[][..]] {
+        let j = jalankan(JIR_PEMBAGI_JALAN, &["--jit"], env);
+        assert_eq!((v.sukses, &v.stdout, &v.stderr), (j.sukses, &j.stdout, &j.stderr), "{env:?}");
+    }
+    sama_dengan_interpreter(JIR_PEMBAGI_JALAN);
+}
+
+/// Bawaan teks yang menulis ke penyangga `CADANGAN_TEKS` (`VmValue::str_tulis`, `str_ops::inti::*_ke`):
+/// ASCII dan bukan ASCII bergantian di loop panas (penyangga yang dipakai ulang tidak membawa sisa isi lama),
+/// pola kosong, pengganti lebih panjang/pendek, dan batas hasil `replace` yang gagal di akhir.
+const TEKS_KE_PENYANGGA: &str = r#"package main
+pub fn main() {
+    var h = 0
+    let kata = ["abc-def", "Ünïcødé-ß", "", "x", "ΣΑΣ σας", "a--b--c"]
+    for r in 0..3000 {
+        let s = kata[r % 6] + str(r % 7)
+        let u = str::upper(s)
+        let l = str::lower(u)
+        let b = str::reverse(l)
+        let g = str::replace(b, "-", "__")
+        let e = str::replace(g, "", ".")
+        let k = str::replace(e, "_", "")
+        h = h + len(u) + len(l) * 3 + len(b) * 5 + len(g) * 7 + len(e) * 11 + len(k) * 13
+        if r < 12 { wok(u, l, b, g, e, k) }
+    }
+    wok(h)
+    let besar = str::repeat("a", 100000)
+    wok(len(str::replace(besar, "", str::repeat("z", 100000))))
+}
+"#;
+
+#[test]
+fn teks_ke_penyangga_sama_dengan_vm() {
+    let v = jalankan(TEKS_KE_PENYANGGA, &["--vm"], &[]);
+    assert!(!v.sukses, "harus gagal di baris terakhir: {}{}", v.stdout, v.stderr);
+    for env in [&[JIR][..], &[JIR, STRES][..], &[JIR, STRES, ACAK][..], &[][..]] {
+        let j = jalankan(TEKS_KE_PENYANGGA, &["--jit"], env);
+        assert_eq!((v.sukses, &v.stdout, &v.stderr), (j.sukses, &j.stdout, &j.stderr), "{env:?}");
+    }
+    sama_dengan_interpreter(TEKS_KE_PENYANGGA);
+}
+
+/// Larik panjang berpenanda jenis (penyimpanan rapat pernah dicoba di sini, lihat `jir-rencana.md`) yang dipinjam VM
+/// di tengah loop panas — pecahan, bool, bulat 128 bit, `push`, salinan bersama, larik yang diserahkan ke fungsi,
+/// indeks negatif — dan bacaan di luar batas yang gagal di akhir.
+const JIR_LARIK_PANJANG: &str = r#"package main
+fn jumlah(xs) { var t = 0
+    for _, x in xs { t = t + x }
+    return t }
+pub fn main() {
+    var a: [200]int
+    var seed = 7
+    for r in 0..4000 {
+        seed = (seed * 1103515245 + 12345) % 2147483648
+        let i = r % 200
+        a[i] = a[i] + seed % 1000 - 500
+        if a[(i * 7) % 200] < a[i] { let t = a[i]
+            a[i] = a[(i * 7) % 200]
+            a[(i * 7) % 200] = t }
+        if r == 1000 { a[5] = 2.5 }
+        if r == 1500 { a[6] = 9223372036854775807 + 10 }
+        if r == 1600 { a[6] = 1 }
+        if r == 2000 { wok(jumlah(a)) }
+        if r == 2500 { a = arr::push(a, 3) }
+        if r == 3000 { a[7] = true
+            wok(a[7])
+            a[7] = 0 }
+    }
+    wok(a[0], a[5], a[-1], a[-2], len(a), jumlah(a))
+    // Salinan dibuat di tengah loop: penyimpanannya dibagi, tulisan sesudahnya tidak boleh menembus.
+    var b: [100]int
+    var simpan = [0]
+    for r in 0..3000 {
+        b[r % 100] = b[r % 100] + r
+        if r == 1234 { simpan = b }
+        if r % 3 == 0 { b[(r + 1) % 100] = b[(r + 2) % 100] - b[r % 100] }
+    }
+    wok(jumlah(b), jumlah(simpan), b[-1], simpan[-1])
+    // Pecahan rapat yang ditulisi bulat, lalu diurutkan VM.
+    var f: [80]float
+    for r in 0..3000 {
+        let i = r % 80
+        f[i] = f[i] * 0.5 + r * 0.25
+        if r == 2222 { f[3] = 4 }
+    }
+    let g = arr::sort(f)
+    wok(f[3], f[-1], g[0], g[-1], len(g))
+    wok(a[500])
+}
+"#;
+
+#[test]
+fn jir_larik_panjang_sama_dengan_vm() {
+    let v = jalankan(JIR_LARIK_PANJANG, &["--vm"], &[]);
+    assert!(!v.sukses, "harus gagal di baris terakhir: {}{}", v.stdout, v.stderr);
+    for env in [&[JIR][..], &[JIR, STRES][..], &[JIR, STRES, ACAK][..], &[][..]] {
+        let j = jalankan(JIR_LARIK_PANJANG, &["--jit"], env);
+        assert_eq!((v.sukses, &v.stdout, &v.stderr), (j.sukses, &j.stdout, &j.stderr), "{env:?}");
+    }
+    sama_dengan_interpreter(JIR_LARIK_PANJANG);
+}
+
+/// Argumen teks callee sisipan dari lokal yang mati sesudah panggilan dipindah, bukan diklon (`mati_sesudah`): lokal
+/// yang dibaca lagi, argumen ganda `f(s, s)`, lokal di luar loop, dan teks yang ditimpa lalu kembali ke cadangan.
+const ARG_TEKS_PINDAH: &str = r#"package main
+
+fn hitung(h: int, s: str) -> int {
+    var a: int = h
+    for i in 0..len(s) { a = (a * 31 + (str::char_at(s, i) as int)) % 1000003 }
+    return a
+}
+
+fn dua(h: int, s: str, t: str) -> int { return hitung(hitung(h, s), t) }
+
+pub fn main() {
+    var h: int = 7
+    let tetap: str = "tetap-di-luar"
+    for r in 0..3000 {
+        let a: str = "x" + str(r % 97) + "-" + str(r % 13)
+        h = hitung(h, a)
+        let b: str = str::upper(a) + "!"
+        h = hitung(h, b)
+        h = h + len(b)
+        let c: str = str::reverse(a)
+        h = dua(h, c, c)
+        h = hitung(h, tetap)
+    }
+    wok(h)
+    wok(tetap)
+}
+"#;
+
+#[test]
+fn argumen_teks_dipindah_sama_dengan_vm() {
+    let v = jalankan(ARG_TEKS_PINDAH, &["--vm"], &[]);
+    assert!(v.sukses, "{}{}", v.stdout, v.stderr);
+    for env in [&[JIR][..], &[JIR, STRES][..], &[JIR, STRES, ACAK][..], &[][..]] {
+        let j = jalankan(ARG_TEKS_PINDAH, &["--jit"], env);
+        assert_eq!((v.sukses, &v.stdout, &v.stderr), (j.sukses, &j.stdout, &j.stderr), "{env:?}");
+    }
+    sama_dengan_interpreter(ARG_TEKS_PINDAH);
+}
+
+const TEKS_KONST_KIRI: &str = r##"package main
+
+fn nama(i: int) -> str {
+    if i % 2 == 0 { return "genap" }
+    return "ganjil"
+}
+
+fn hitung(h: int, s: str) -> int {
+    var a: int = h
+    for i in 0..len(s) { a = (a * 31 + (str::char_at(s, i) as int)) % 1000003 }
+    return a
+}
+
+pub fn main() {
+    var h: int = 3
+    let sep: str = ":"
+    var acc: str = ""
+    for r in 0..3000 {
+        let d: int = -1 - (r % 2)
+        let a: str = "item-" + str(r % 997) + sep + str(r % d)
+        let b: str = "a" + "b" + str(r % 7)
+        let c: str = str::replace("x-y", "-", sep) + str::replace(a, sep, "_")
+        h = hitung(h, a)
+        h = hitung(h, b)
+        h = hitung(h, c)
+        h = hitung(h, nama(r))
+        if b == "ab3" { h = h + 1 }
+        let m: int = match nama(r) { "genap" => 2, _ => 5 }
+        h = h + m
+        if r % 500 == 0 { acc = acc + "#" + sep }
+    }
+    wok(h)
+    wok(acc)
+    wok(sep + "akhir")
+}
+"##;
+
+#[test]
+fn konstanta_teks_maya_sama_dengan_vm() {
+    let v = jalankan(TEKS_KONST_KIRI, &["--vm"], &[]);
+    assert!(v.sukses, "{}{}", v.stdout, v.stderr);
+    for env in [&[JIR][..], &[JIR, STRES][..], &[JIR, STRES, ACAK][..], &[][..]] {
+        let j = jalankan(TEKS_KONST_KIRI, &["--jit"], env);
+        assert_eq!((v.sukses, &v.stdout, &v.stderr), (j.sukses, &j.stdout, &j.stderr), "{env:?}");
+    }
+    sama_dengan_interpreter(TEKS_KONST_KIRI);
+}
+
+/// AGI-20261202-03 di kode native: `fcvt` lalu `fcmp` membulatkan bulat di atas 2^53; tepi 2^63, MIN, NaN.
+const BANDING_BULAT_PECAHAN: &str = r#"package main
+fn bandingkan(i: int, f: float) -> int {
+    var k = 0
+    if i == f { k = k + 1 }
+    if i != f { k = k + 2 }
+    if i < f { k = k + 4 }
+    if i <= f { k = k + 8 }
+    if i > f { k = k + 16 }
+    if i >= f { k = k + 32 }
+    if f < i { k = k + 64 }
+    if f <= i { k = k + 128 }
+    if f > i { k = k + 256 }
+    if f >= i { k = k + 512 }
+    if f == i { k = k + 1024 }
+    if f != i { k = k + 2048 }
+    return k
+}
+pub fn main() {
+    let a = 9007199254740993
+    let b = 9007199254740992.0
+    wok(a == b, a != b, a < b, a <= b, a > b, a >= b, b < a, b >= a)
+    wok(9007199254740993 == 9007199254740992.0, 9007199254740993 > 9007199254740992.0, 1 == 1.0, 2 < 2.5, 3 >= 3.0)
+    let n = 0.0 / 0.0
+    wok(a == n, a < n, a >= n, n <= a, -5 < -4.5, -5 > -5.5, 5 <= 5.0)
+    wok([a, 1.5, b, 0, -2.5].sort())
+    wok(match a { 9007199254740992.0 => "cocok", _ => "tidak" })
+    let mx = 9223372036854775807
+    let mn = -9223372036854775807 - 1
+    let is = [a, a - 1, a + 1, mx, mn, 0, -1, 5, -5, 3, mx - 1, mn + 1]
+    let fs = [b, b + 2.0, 9223372036854775808.0, -9223372036854775808.0, n, 0.5, -0.5, 5.0, -4.5, -5.5, 1.0e300, -1.0e300, 0.0, 3.0000000000000004, 9223372036854774784.0]
+    var jumlah = 0
+    for r in 0..200 {
+        for _, i in is {
+            for _, f in fs {
+                jumlah = jumlah + bandingkan(i, f) * (r % 3 + 1)
+            }
+        }
+    }
+    wok(jumlah)
+    for _, i in is { var baris = "" ; for _, f in fs { baris = baris + str(bandingkan(i, f)) + " " } ; wok(baris) }
+}
+"#;
+
+#[test]
+fn bulat_lawan_pecahan_tepat_di_kode_native() {
+    let v = jalankan(BANDING_BULAT_PECAHAN, &["--vm"], &[]);
+    assert!(v.sukses, "{}{}", v.stdout, v.stderr);
+    for env in [&[JIR][..], &[JIR, STRES][..], &[JIR, STRES, ACAK][..], &[][..], &[("JRG_JIT_JIR", "mati")][..]] {
+        let j = jalankan(BANDING_BULAT_PECAHAN, &["--jit"], env);
+        assert_eq!((v.sukses, &v.stdout, &v.stderr), (j.sukses, &j.stdout, &j.stderr), "{env:?}");
+    }
+    sama_dengan_interpreter(BANDING_BULAT_PECAHAN);
+}

@@ -112,8 +112,16 @@ impl Parser {
     fn parse_expr_with_bp_inti(&mut self, min_bp: u8) -> Result<Expr, ParseError> {
         let lo = self.span_lo();
         let mut lhs = self.parse_prefix()?;
-
+        // Operator kiri-asosiatif dan postfix membungkus `lhs` di LOOP, bukan rekursi, jadi AST-nya bisa sedalam apa
+        // pun tanpa menaikkan `dalam` — penelusur AST sesudahnya yang meledak (AGI-20261119-03). Tiap bungkus dihitung.
+        let mut bungkus = 0u32;
         loop {
+            bungkus += 1;
+            if self.dalam + bungkus > super::MAKS_SARANG + 1 {
+                return Err(self.error(format!(
+                    "sarang terlalu dalam — lebih dari {} tingkat kurung, blok, atau operator bertumpuk\n\
+                     bantuan: pecah ekspresinya lewat variabel sementara atau fungsi", super::MAKS_SARANG)));
+            }
             // Check for infix operators first (before postfix, to respect bp)
             {
                 let kind = &self.current().kind;
@@ -171,8 +179,8 @@ impl Parser {
 
                     // Pipe: lhs |> rhs_call
                     if matches!(&self.tokens[self.pos - 1].kind, TokenKind::Pipe) {
-                        let rhs = Box::new(self.parse_expr_with_bp(r_bp)?);
-                        lhs = Expr::Pipe { lhs: Box::new(lhs), rhs, span: self.merge_span(lo) };
+                        let rhs = self.parse_expr_with_bp(r_bp)?;
+                        lhs = self.turunkan_pipa(lhs, rhs, self.merge_span(lo));
                         continue;
                     }
 
@@ -213,7 +221,15 @@ impl Parser {
                         let field = self.expect_ident_or_kw()?;
                         if self.at_exact(&TokenKind::LParen) {
                             self.advance();
-                            let args = self.parse_call_args()?;
+                            let a0 = self.span_lo();
+                            let (args, bernama) = self.parse_arg_penuh()?;
+                            let sebar = std::mem::take(&mut self.arg_sebar);
+                            // Dulu `...` dan argumen bernama di pemanggilan METHOD dibuang tanpa pesan (AGI-20261119-02).
+                            if !bernama.is_empty() || sebar.iter().any(|x| *x) {
+                                return Err(self.error_di(format!(
+                                    "argumen bernama dan `...` belum didukung di pemanggilan method `.{0}(..)` — tulis \
+                                     sebagai fungsi tipenya, mis. `Tipe::{0}(x, ..)`", field), self.merge_span(a0)));
+                            }
                             self.expect(&TokenKind::RParen)?;
                             Expr::Method { obj: Box::new(lhs), method: field, args, span: self.merge_span(lo) }
                         } else {
@@ -434,7 +450,8 @@ impl Parser {
                 let mut anotasi = None;
                 if self.at_exact(&TokenKind::Arrow) {
                     self.advance();
-                    anotasi = self.parse_type().ok();
+                    // Galat tipe tidak ditelan, dan anotasinya ikut ke AST (dulu `.ok()` + `ret: None`, AGI-20261119-04).
+                    anotasi = Some(self.parse_type()?);
                 }
                 let keluarga_luar = std::mem::replace(&mut self.keluarga, Keluarga::dari_anotasi(anotasi.as_ref()));
                 let body = (|| -> Result<Box<Expr>, ParseError> { Ok(Box::new(if self.at_exact(&TokenKind::LBrace) {
@@ -446,7 +463,7 @@ impl Parser {
                 })) })();
                 self.keluarga = keluarga_luar;
                 let body = body?;
-                Ok(Expr::Closure { params, is_move: false, ret: None, body: body.into(), span: self.merge_span(lo) })
+                Ok(Expr::Closure { params, is_move: false, ret: anotasi, body: body.into(), span: self.merge_span(lo) })
             }
             // Rust-style closure: |params| expr  or  move |params| expr
             TokenKind::Or | TokenKind::OrOr => {
@@ -636,6 +653,14 @@ impl Parser {
                 _ => {}
             }
         }
+        // `f(c ? a : b)`: di daftar argumen galatnya sudah di `a`, tepat sesudah `?`.
+        if matches!(kb(1), Some(TokenKind::Question)) && matches!(self.current().kind,
+            TokenKind::IntLit(_) | TokenKind::FloatLit(_) | TokenKind::StringLit(_) | TokenKind::Ident(_)
+            | TokenKind::KwTrue | TokenKind::KwFalse) {
+            return Some(concat!(
+                "ternary di JRG ditulis `syarat $ a : b` — `?` di JRG cuma berarti meneruskan ",
+                "galat (`f()?`)").to_string());
+        }
         // `c ? a : b` gaya C: `?` sudah dibaca sebagai penerus galat, lalu `:` tidak punya tempat.
         if matches!(self.current().kind, TokenKind::Colon) {
             let mut i = self.pos;
@@ -646,6 +671,28 @@ impl Parser {
                         "galat (`f()?`)").to_string()),
                     TokenKind::Semi | TokenKind::LBrace | TokenKind::RBrace => break,
                     _ => i = j,
+                }
+            }
+        }
+        // `make(chan int, 1)` (Go).
+        if matches!(self.current().kind, TokenKind::KwChan) && matches!(kb(1), Some(TokenKind::LParen))
+            && matches!(kb(2), Some(TokenKind::Ident(n)) if n == "make") {
+            return Some("`make(chan T, n)` gaya Go bukan bentuk JRG — channel dibuat `Chan::new(n)` (`n` = kapasitas, \
+                         0 tanpa penyangga)".to_string());
+        }
+        // `(a, b) => a + b` (JavaScript): kurung sudah dibaca sebagai ekspresi, `=>` tak punya tempat.
+        if matches!(self.current().kind, TokenKind::FatArrow) && matches!(kb(1), Some(TokenKind::RParen | TokenKind::Ident(_))) {
+            return Some("fungsi tanpa nama di JRG ditulis `|a, b| a + b` (atau `|a| { .. }`), bukan `(a, b) => ..`".to_string());
+        }
+        // `lambda a: a + 1` (Python): `lambda a` dibaca dua nama, `:` tak punya tempat.
+        if matches!(self.current().kind, TokenKind::Colon) {
+            let mut i = self.pos;
+            while let Some(j) = i.checked_sub(1) {
+                match &self.tokens[j].kind {
+                    TokenKind::Ident(n) if n == "lambda" =>
+                        return Some("`lambda a: ..` (Python) bukan bentuk JRG — fungsi tanpa nama ditulis `|a| a + 1`".to_string()),
+                    TokenKind::Ident(_) | TokenKind::Comma => i = j,
+                    _ => break,
                 }
             }
         }
@@ -812,7 +859,9 @@ impl Parser {
     {
         let mut args = Vec::new();
         let mut bernama: Vec<(String, Expr)> = Vec::new();
-        self.arg_sebar.clear();
+        // Penanda `...` LOKAL: panggilan bersarang di dalam argumen dulu menimpa `self.arg_sebar` milik panggilan
+        // luar, jadi penandanya tergeser ke argumen lain (AGI-20261119-02). Ditetapkan sekali, sesudah semua diurai.
+        let mut sebar: Vec<bool> = Vec::new();
         while !self.at_exact(&TokenKind::RParen) {
             let ini_sebar = self.eat(&TokenKind::DotDotDot);
             let nama = if !ini_sebar { self.nama_argumen() } else { None };
@@ -831,11 +880,12 @@ impl Parser {
                                 .to_string()));
                     }
                     args.push(e);
-                    self.arg_sebar.push(ini_sebar);
+                    sebar.push(ini_sebar);
                 }
             }
             if !self.eat(&TokenKind::Comma) { break; }
         }
+        self.arg_sebar = sebar;
         Ok((args, bernama))
     }
 
@@ -880,6 +930,39 @@ impl Parser {
             ],
             span,
         }
+    }
+
+    /// `a |> f(x)` jadi `{ let $pipa = a; f($pipa, x) }`, dan `a |> g` jadi `{ let $pipa = a; g($pipa) }`: kiri
+    /// dievaluasi dulu, satu aturan untuk semua mesin; argumen bernama/sebar (sudah jadi `::terap*`) ikut menerima
+    /// `a` sebagai argumen pertama (AGI-20261201-24).
+    fn turunkan_pipa(&mut self, lhs: Expr, rhs: Expr, span: Span) -> Expr {
+        let nama = format!("$pipa{}", self.pos);
+        let p = Expr::Ident(nama.clone(), span);
+        let terap = |e: &Expr, n: &str| matches!(e, Expr::PathExpr { segments, .. }
+            if segments.len() == 2 && segments[0].is_empty() && segments[1] == n);
+        let depan = |pos: Expr| match pos {
+            Expr::Array { mut elems, span } => { elems.insert(0, p.clone()); Expr::Array { elems, span } }
+            lain => Expr::Call { func: Box::new(jalur_bawaan(&["arr", "__sebar"], span)),
+                args: vec![Expr::Array { elems: vec![p.clone()], span }, lain], span },
+        };
+        let panggil = match rhs {
+            Expr::Call { func, mut args, span: cs } if terap(&func, "terap") && args.len() == 2 => {
+                let pos = args.remove(1);
+                args.insert(1, depan(pos));
+                Expr::Call { func, args, span: cs }
+            }
+            Expr::Call { func, mut args, span: cs } if terap(&func, "terap_bernama") && args.len() == 4 => {
+                let pos = args.remove(1);
+                args.insert(1, depan(pos));
+                Expr::Call { func, args, span: cs }
+            }
+            Expr::Call { func, mut args, span: cs } => { args.insert(0, p.clone()); Expr::Call { func, args, span: cs } }
+            lain => Expr::Call { func: Box::new(lain), args: vec![p.clone()], span },
+        };
+        let ikat = Stmt::Let(LetStmt { is_mut: false, ownership: None,
+            pattern: Pattern::Ident { name: nama, is_mut: false, span }, ty: None, init: Box::new(lhs),
+            lifetime: None, span });
+        Expr::Block(Block { stmts: vec![ikat], tail: Some(Box::new(panggil)), span })
     }
 
     pub(crate) fn bangun_panggilan(

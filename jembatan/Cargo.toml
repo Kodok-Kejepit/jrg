@@ -3,7 +3,7 @@
 # dan dua pustaka statis Rust dalam satu biner saling menimpa simbol alokator dan panik.
 [package]
 name = "jrg_jembatan"
-version     = "0.6.1"
+version     = "0.6.4"
 edition = "2021"
 publish = false
 
@@ -14,6 +14,9 @@ path = "src/lib.rs"
 
 [dependencies]
 jrgc = { path = "..", default-features = false, features = ["canvas"] }
+
+[target.'cfg(unix)'.dependencies]
+libc = "=0.2.186"
 
 [profile.release]
 opt-level     = 2

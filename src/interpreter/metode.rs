@@ -94,7 +94,7 @@ impl Interpreter {
         if let Some((n, _)) = crate::interpreter::bentuk_hof_method(method) {
             let punya = match &obj {
                 Value::Array(_) => !matches!(method, "map_err" | "and_then"),
-                Value::Enum { variant, .. } => match method {
+                Value::Enum { variant, type_name, .. } if matches!(type_name.as_str(), "Option" | "Result") => match method {
                     "map" | "and_then" => matches!(variant.as_str(), "Some" | "None" | "Ok" | "Err"),
                     "map_err" => matches!(variant.as_str(), "Ok" | "Err"),
                     _ => false,
@@ -188,6 +188,14 @@ impl Interpreter {
             if let Some(r) = Self::metode_str(s, method, &args) { return r; }
         }
 
+        // Enum milik program yang variannya kebetulan bernama `Ok`/`Some`/…: method `Option`/`Result` bukan miliknya,
+        // seperti di `--vm` (AGI-20261120-09) — dulu `Status::Ok.map(f)` mengubahnya jadi `Status::Ok(())`.
+        if let Value::Enum { type_name, .. } = &obj {
+            if !matches!(type_name.as_str(), "Option" | "Result") && matches!(method, "and_then" | "err" | "expect"
+                | "is_err" | "is_none" | "is_ok" | "is_some" | "map" | "map_err" | "ok" | "unwrap" | "unwrap_err" | "unwrap_or") {
+                return runtime_err!("{}", crate::interpreter::pesan_method_tak_ada(&obj.type_name(), method, "", None));
+            }
+        }
         match (&obj, method) {
             // String built-in methods: satu definisi, di `metode_str`,
             // karena VM memanggil yang sama.
@@ -295,7 +303,7 @@ impl Interpreter {
                 if args.is_empty() {
                     return runtime_err!("{}", crate::interpreter::pesan_metode_argumen("arr", "take", args.len()));
                 }
-                let n = args.first().map(|v| cacah_untuk("arr::take", v)).transpose()?.unwrap_or(0);
+                let n = args.first().map(|v| crate::interpreter::eval_expr::jumlah_untuk("arr::take", "jumlah", v)).transpose()?.unwrap_or(0);
                 Ok(Value::Array(a.iter().take(n).cloned().collect()))
             }
             // Nama yang DITULIS diteruskan: kalimat galatnya menyebutnya.
@@ -305,7 +313,7 @@ impl Interpreter {
                 if args.is_empty() {
                     return runtime_err!("{}", crate::interpreter::pesan_metode_argumen("arr", "chunks", args.len()));
                 }
-                let size = args.first().map(|v| cacah_untuk("arr::chunks", v)).transpose()?.unwrap_or(1);
+                let size = args.first().map(|v| crate::interpreter::eval_expr::jumlah_untuk("arr::chunks", "ukuran", v)).transpose()?.unwrap_or(1);
                 // Dulu `size` 0 diam-diam dijepit jadi 1 (`.max(1)`), jadi
                 // `arr.chunks(0)` — hampir pasti salah ketik atau salah
                 // hitung — jalan terus seolah-olah `arr.chunks(1)` diminta.
@@ -318,7 +326,7 @@ impl Interpreter {
                 if args.is_empty() {
                     return runtime_err!("{}", crate::interpreter::pesan_metode_argumen("arr", "windows", args.len()));
                 }
-                let size = args.first().map(|v| cacah_untuk("arr::windows", v)).transpose()?.unwrap_or(1);
+                let size = args.first().map(|v| crate::interpreter::eval_expr::jumlah_untuk("arr::windows", "ukuran", v)).transpose()?.unwrap_or(1);
                 if size == 0 {
                     return runtime_err!("{}", crate::interpreter::pesan_ukuran_tak_masuk_akal("arr::windows", "ukuran", 0));
                 }

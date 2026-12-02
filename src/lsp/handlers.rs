@@ -58,6 +58,10 @@ impl LspState {
             "textDocument/hover"       => vec![self.handle_hover(&lsp)],
             "textDocument/definition"  => vec![self.handle_definition(&lsp)],
             "textDocument/documentSymbol" => vec![self.handle_symbols(&lsp)],
+            "textDocument/references"  => vec![self.handle_references(&lsp, false)],
+            "textDocument/documentHighlight" => vec![self.handle_references(&lsp, true)],
+            "textDocument/prepareRename" => vec![self.handle_prepare_rename(&lsp)],
+            "textDocument/rename"      => vec![self.handle_rename(&lsp)],
             "$/cancelRequest"
             | "workspace/didChangeConfiguration"
             | "workspace/didChangeWatchedFiles" => vec![],
@@ -88,6 +92,9 @@ impl LspState {
             ("hoverProvider",          "true".to_string()),
             ("definitionProvider",     "true".to_string()),
             ("documentSymbolProvider", "true".to_string()),
+            ("referencesProvider",     "true".to_string()),
+            ("documentHighlightProvider", "true".to_string()),
+            ("renameProvider", json_obj(&[("prepareProvider", "true".to_string())])),
             ("diagnosticProvider", json_obj(&[
                 ("interFileDependencies", "false".to_string()),
                 ("workspaceDiagnostics",  "false".to_string()),
@@ -273,6 +280,81 @@ impl LspState {
         LspResponse::ok(msg.id.as_ref(), result)
     }
 
+    // ── textDocument/references, documentHighlight, rename ───────────────
+
+    /// Nama di bawah kursor dan tiap kemunculannya di berkas itu, dari token lexer: teks dan komentar tidak ikut,
+    /// interpolasi `${..}` ikut. Cakupannya SATU berkas, dan nama yang sama di fungsi lain ikut terhitung.
+    fn kemunculan(&self, msg: &LspMessage) -> Option<(String, String, Vec<crate::lexer::Span>, crate::lexer::Span)> {
+        use crate::lexer::{lex, SourceFile, TokenKind};
+        let uri = uri_dari(msg)?;
+        let doc = self.documents.get(&uri)?;
+        let pos = msg.params.as_ref()?.get("position")?;
+        let off = byte_dari_posisi(&doc.content, pos.get("line")?.as_i64()? as usize, pos.get("character")?.as_i64()? as usize);
+        let sf = SourceFile { id: 0, name: uri.clone(), src: doc.content.clone() };
+        let tokens = lex(&sf).ok()?;
+        let nama_di = |t: &crate::lexer::Token| match &t.kind { TokenKind::Ident(n) => Some(n.clone()), _ => None };
+        let kena = tokens.iter().find(|t| nama_di(t).is_some() && t.span.lo.0 as usize <= off && off <= t.span.hi.0 as usize)?;
+        let nama = nama_di(kena)?;
+        let semua = tokens.iter().filter(|t| nama_di(t).as_deref() == Some(nama.as_str())).map(|t| t.span).collect();
+        Some((uri, nama, semua, kena.span))
+    }
+
+    fn handle_references(&self, msg: &LspMessage, sorot: bool) -> LspResponse {
+        let Some((uri, _, semua, _)) = self.kemunculan(msg) else { return LspResponse::ok(msg.id.as_ref(), "null".to_string()) };
+        let doc = &self.documents[&uri];
+        let isi: Vec<String> = semua.iter().map(|sp| {
+            let (l0, c0) = posisi_dari_byte(&doc.content, sp.lo.0 as usize);
+            let (l1, c1) = posisi_dari_byte(&doc.content, sp.hi.0 as usize);
+            let r = Range::new(l0, c0, l1, c1).to_json();
+            if sorot { json_obj(&[("range", r)]) } else { json_obj(&[("uri", json_str(&uri)), ("range", r)]) }
+        }).collect();
+        LspResponse::ok(msg.id.as_ref(), json_arr(&isi))
+    }
+
+    /// Bawaan bahasa tidak bisa diganti namanya dari satu berkas: kalimatnya sama untuk `prepareRename` dan `rename`.
+    fn alasan_tolak_rename(nama: &str) -> Option<String> {
+        crate::vm::daftar_builtin().iter().any(|b| b == nama).then(|| crate::terjemah::t(&format!(
+            "`{}` adalah bawaan bahasa — namanya tidak bisa diganti dari berkas ini", nama)))
+    }
+
+    fn handle_prepare_rename(&self, msg: &LspMessage) -> LspResponse {
+        let Some((uri, nama, _, sp)) = self.kemunculan(msg) else { return LspResponse::ok(msg.id.as_ref(), "null".to_string()) };
+        if let Some(a) = Self::alasan_tolak_rename(&nama) { return LspResponse::err(msg.id.as_ref(), -32803, &a) }
+        let doc = &self.documents[&uri];
+        let (l0, c0) = posisi_dari_byte(&doc.content, sp.lo.0 as usize);
+        let (l1, c1) = posisi_dari_byte(&doc.content, sp.hi.0 as usize);
+        LspResponse::ok(msg.id.as_ref(), json_obj(&[("range", Range::new(l0, c0, l1, c1).to_json()), ("placeholder", json_str(&nama))]))
+    }
+
+    fn handle_rename(&self, msg: &LspMessage) -> LspResponse {
+        use crate::lexer::{lex, SourceFile, TokenKind};
+        let Some((uri, nama, semua, _)) = self.kemunculan(msg) else { return LspResponse::ok(msg.id.as_ref(), "null".to_string()) };
+        let baru = msg.params.as_ref().and_then(|p| p.get("newName")).and_then(|v| v.as_str()).unwrap_or("").to_string();
+        if let Some(a) = Self::alasan_tolak_rename(&nama) { return LspResponse::err(msg.id.as_ref(), -32803, &a) }
+        // Nama baru harus satu identifier, bukan kata kunci; dan belum dipakai di berkas — dua nama yang melebur
+        // diam-diam mengubah arti program.
+        let sf = SourceFile { id: 0, name: String::new(), src: baru.clone() };
+        let sah = matches!(lex(&sf).ok().as_deref(), Some([t, rest @ ..]) if matches!(&t.kind, TokenKind::Ident(n) if *n == baru)
+            && rest.iter().all(|r| matches!(r.kind, TokenKind::Eof | TokenKind::Semi)));
+        if !sah {
+            return LspResponse::err(msg.id.as_ref(), -32602, &crate::terjemah::t(&format!(
+                "`{}` bukan nama yang sah di JRG (harus satu identifier, bukan kata kunci)", baru)));
+        }
+        let doc = &self.documents[&uri];
+        let sf = SourceFile { id: 0, name: uri.clone(), src: doc.content.clone() };
+        if baru != nama && lex(&sf).map(|ts| ts.iter().any(|t| matches!(&t.kind, TokenKind::Ident(n) if *n == baru))).unwrap_or(false) {
+            return LspResponse::err(msg.id.as_ref(), -32602, &crate::terjemah::t(&format!(
+                "`{}` sudah dipakai di berkas ini — mengganti `{}` jadi nama itu akan meleburkan keduanya", baru, nama)));
+        }
+        let ubah: Vec<String> = semua.iter().map(|sp| {
+            let (l0, c0) = posisi_dari_byte(&doc.content, sp.lo.0 as usize);
+            let (l1, c1) = posisi_dari_byte(&doc.content, sp.hi.0 as usize);
+            json_obj(&[("range", Range::new(l0, c0, l1, c1).to_json()), ("newText", json_str(&baru))])
+        }).collect();
+        let changes = format!("{{{}:{}}}", json_str(&uri), json_arr(&ubah));
+        LspResponse::ok(msg.id.as_ref(), json_obj(&[("changes", changes)]))
+    }
+
     // ── textDocument/documentSymbol ───────────────────────────────────────
 
     fn handle_symbols(&self, msg: &LspMessage) -> LspResponse {
@@ -335,15 +417,30 @@ impl LspState {
         let tokens = match lex(&sf) {
             Ok(t) => t,
             Err(e) => {
-                diags.push(Diagnostic::error(rentang(e.span), &format!("lex: {}", e.msg)));
+                diags.push(Diagnostic::error(rentang(e.span), &format!("lex: {}", crate::terjemah::t(&e.msg))));
                 return diags;
             }
         };
 
         // Parse errors
-        let (_, errs) = parse(tokens, true);
+        let (file, errs) = parse(tokens, true);
+        let bersih = errs.is_empty();
         for e in errs {
-            diags.push(Diagnostic::error(rentang(e.span), &e.msg));
+            diags.push(Diagnostic::error(rentang(e.span), &crate::terjemah::t(&e.msg)));
+        }
+        // Berkas yang terurai bersih juga diperiksa seperti `jrgc --periksa` (nama tak dideklarasikan, jumlah
+        // argumen, anggota yang tak ada) — dulu LSP cuma melaporkan galat urai. Galat di modul lain dilewati.
+        if bersih {
+            let dir = doc.uri.strip_prefix("file://").map(std::path::Path::new)
+                .and_then(|p| p.parent()).map(|p| p.to_path_buf()).unwrap_or_else(|| std::path::PathBuf::from("."));
+            let periksa = std::panic::catch_unwind(std::panic::AssertUnwindSafe(||
+                crate::vm::periksa_dengan_paths(&file, vec![dir])));
+            if let Ok(Err(galat)) = periksa {
+                for e in galat {
+                    let Some(sp) = e.span.filter(|s| s.file_id == 0) else { continue };
+                    diags.push(Diagnostic::error(rentang(sp), &crate::terjemah::t(&e.msg)));
+                }
+            }
         }
 
         diags
@@ -433,6 +530,20 @@ fn extract_word_at_cursor(
 }
 
 /// Ubah offset byte jadi posisi LSP.
+/// Kebalikan `posisi_dari_byte`: baris dan kolom UTF-16 LSP ke offset bita.
+fn byte_dari_posisi(src: &str, baris: usize, kolom: usize) -> usize {
+    let mut awal = 0usize;
+    for _ in 0..baris {
+        match src[awal..].find('\n') { Some(i) => awal += i + 1, None => return src.len() }
+    }
+    let mut u16 = 0usize;
+    for (i, c) in src[awal..].char_indices() {
+        if u16 >= kolom || c == '\n' { return awal + i; }
+        u16 += c.len_utf16();
+    }
+    src.len()
+}
+
 fn posisi_dari_byte(src: &str, byte: usize) -> (u32, u32) {
     // Rapatkan ke batas karakter terdekat.
     let mut byte = byte.min(src.len());

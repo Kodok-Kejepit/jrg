@@ -2,6 +2,7 @@
 
 use std::sync::{Arc, Mutex};
 
+use super::vm::PilihVm;
 use super::opcode::OpCode;
 use super::value::{Label, Peta, VmValue, VmFunction, VmClosure, UpvalSrc};
 use super::channel::{VmChannel, spawn_goroutine, SpawnTask};
@@ -250,10 +251,15 @@ impl Vm {
                     let sasaran = self.pop(sp)?;
                     let VmValue::Array(a) = sasaran else {
                         if bentuk_method {
-                            // Kalimat pintu method yang sama dengan `x.push(1)` biasa.
+                            // Bukan array (`s = s.reverse()` atas teks, handle asing): pemanggilan
+                            // method biasa, lewat pintu method yang sama (AGI-20261119-53).
                             let nama = &nama_arr_ubah(arg)["arr::".len()..];
-                            // Konteksnya PEMANGGILAN method, jadi pintu method.
-                            self.get_field_pintu(&sasaran, nama, sp, true)?;
+                            let f = self.get_method(&sasaran, nama, sp)?;
+                            let mut argumen = vec![sasaran];
+                            argumen.extend(tambahan);
+                            let r = self.call_value_immediate(f, argumen)?;
+                            self.push(r);
+                            continue;
                         }
                         return Err(VmError::at(
                             crate::interpreter::pesan_arg_harus_array(
@@ -817,7 +823,7 @@ impl Vm {
                                 _ => Vec::new(),
                             };
                             let daftar: Vec<VmValue> = minta.lock()
-                                .map(|g| g.clone()).unwrap_or_default();
+                                .map(|g| g.to_vec()).unwrap_or_default();
                             for f in &daftar {
                                 let VmValue::Str(nm) = f else { continue };
                                 if punya.iter().any(|p| p == nm.as_str()) { continue; }
@@ -890,7 +896,7 @@ impl Vm {
                     // `pasangan` menandai iterable yang menghasilkan
                     // (kunci, nilai) alih-alih index — yaitu dict.
                     let (items, pasangan) = match &val {
-                        VmValue::Array(a)  => (a.lock().unwrap().clone(), false),
+                        VmValue::Array(a)  => (a.lock().unwrap().to_vec(), false),
                         // Tuple sengaja tidak ada di sini: interpreter menolaknya,
                         // dan `pesan_tak_bisa_iterasi` yang menjelaskannya.
                         VmValue::Str(s)    => (s.chars().map(VmValue::Rune).collect(), false),
@@ -1195,10 +1201,11 @@ impl Vm {
 
                 OpCode::ChanMake => {
                     // stack top = capacity (Int)
-                    let cap = match self.pop(sp)? {
-                        VmValue::Int(n) => n.max(0) as usize,
-                        _ => 0,
-                    };
+                    // Aturan `Chan::new`: negatif, bukan bulat dan kebesaran ditolak (AGI-20261119-53).
+                    let v = self.pop(sp)?;
+                    let cap = crate::interpreter::kapasitas_chan(
+                        if let VmValue::Int(n) = &v { Some(*n) } else { None }, &v.type_name_penuh(), false)
+                        .map_err(|e| VmError::at(e, sp))?;
                     self.push(VmValue::Channel(VmChannel::new(cap)));
                 }
                 OpCode::ChanSend => {
@@ -1286,6 +1293,7 @@ impl Vm {
                     // Sama dengan `<-c`/`c <- v`: operasi yang tak akan pernah berhasil adalah
                     // galat — dulu `select` menggantung, atau menjawab `nil`.
                     if let VmValue::Channel(c) = self.pop(sp)? {
+                        if c.is_closed() { self.pilih_selesai(); }
                         if arg == 0 && c.is_closed() && c.len() == 0 {
                             return Err(VmError::at(crate::antrean::PESAN_TERIMA_TERTUTUP.to_string(), sp));
                         }
@@ -1307,9 +1315,23 @@ impl Vm {
                             // `coba_terima`, bukan `has_value` + `recv`: di channel tanpa penyangga
                             // pengirim yang menunggu baru menaruh nilainya sesudah melihat penerima.
                             self.pop(sp)?;
-                            match c.coba_terima() {
-                                Ok(val) => self.push(val),
-                                Err(_) => self.frames.last_mut().unwrap().ip = arg as usize,
+                            // Nilai yang masuk lewat tawaran milik lengan kanalnya; lengan lain dilewati.
+                            if let Some(nomor) = self.pilih_tutup() {
+                                if nomor == c.nomor() {
+                                    let (_, val) = self.pilih.as_mut().and_then(|p| p.masuk.take()).expect("baru diperiksa");
+                                    self.pilih_selesai();
+                                    self.push(val);
+                                } else {
+                                    self.frames.last_mut().unwrap().ip = arg as usize;
+                                }
+                            } else {
+                                match c.coba_terima() {
+                                    Ok(val) => { self.pilih_selesai(); self.push(val) }
+                                    Err(_) => {
+                                        if c.kapasitas() == 0 { self.pilih_kanal.push(c.clone()); }
+                                        self.frames.last_mut().unwrap().ip = arg as usize
+                                    }
+                                }
                             }
                         }
                         // Bukan channel DITOLAK: dulu dianggap "belum siap", jadi
@@ -1325,7 +1347,12 @@ impl Vm {
                     let ch  = self.peek(1, sp)?.clone();
                     match ch {
                         VmValue::Channel(c) => {
-                            if c.try_send(val.clone()).map_err(|e| VmError::at(e, sp))? {
+                            // Ada nilai masuk lewat tawaran: lengan kirim tidak boleh ikut jalan.
+                            let terkirim = if self.pilih_tutup().is_some() { false } else {
+                                c.try_send(val.clone()).map_err(|e| { self.pilih_selesai(); VmError::at(e, sp) })?
+                            };
+                            if terkirim {
+                                self.pilih_selesai();
                                 self.pop(sp)?; // val
                                 self.pop(sp)?; // ch
                                 // Fall through to arm body
@@ -1341,6 +1368,18 @@ impl Vm {
                 }
                 OpCode::SelectEnd => {
                     if arg != u32::MAX {
+                        if crate::antrean::buntu::PutaranPilih::putaran(&mut self.pilih_buntu) {
+                            self.pilih_selesai();
+                            return Err(VmError::at(crate::antrean::PESAN_BUNTU.to_string(), sp));
+                        }
+                        // Putaran tanpa hasil: tawaran terima didaftarkan di kanal tanpa penyangga dan dibuka.
+                        let kanal = std::mem::take(&mut self.pilih_kanal);
+                        let p = self.pilih.get_or_insert_with(|| PilihVm {
+                            t: crate::antrean::Tawaran::baru(), kanal: Vec::new(), masuk: None, ditutup: false });
+                        for c in kanal { if !p.kanal.iter().any(|x| x.sama(&c)) { p.kanal.push(c); } }
+                        p.ditutup = false;
+                        p.t.buka();
+                        for c in &p.kanal { c.tawarkan_terima(&p.t); }
                         std::thread::sleep(std::time::Duration::from_micros(200));
                         self.frames.last_mut().unwrap().ip = arg as usize;
                     }
@@ -1389,7 +1428,7 @@ impl Vm {
                     crate::host::tulis(&v.to_string());
                     self.push(VmValue::Nil);
                 }
-                OpCode::SelectDefault => { /* default arm no-op */ }
+                OpCode::SelectDefault => { self.pilih_selesai(); }
                 OpCode::GagalCocok => {
                     let v = self.peek(0, sp)?;
                     let pesan = if arg >= 2 {
@@ -1421,7 +1460,7 @@ fn tumbuh_sel(sel: &Mutex<VmValue>, kini: &VmValue, kanan: &VmValue, dorong: boo
     if !Arc::ptr_eq(a, k) || Arc::strong_count(a) != 2 { return false; }
     let tambahan: Vec<VmValue> = match (dorong, kanan) {
         (true, v) => vec![v.clone()],
-        (false, VmValue::Array(b)) => b.lock().unwrap_or_else(|p| p.into_inner()).clone(),
+        (false, VmValue::Array(b)) => b.lock().unwrap_or_else(|p| p.into_inner()).to_vec(),
         _ => return false,
     };
     a.lock().unwrap_or_else(|p| p.into_inner()).extend(tambahan);
@@ -1446,7 +1485,7 @@ fn tambah_tempat(cur: &mut VmValue, rhs: &VmValue) -> bool {
 /// Isi larik yang cuma dimiliki slot ini, tanpa kunci (`Arc::get_mut` + `Mutex::get_mut`).
 pub(crate) fn larik_milik_tunggal(v: &mut VmValue) -> Option<&mut Vec<VmValue>> {
     let VmValue::Array(a) = v else { return None };
-    crate::vm::value::tunggal(a).map(|m| m.get_mut().unwrap_or_else(|p| p.into_inner()))
+    crate::vm::value::tunggal(a).map(|m| &mut **m.get_mut().unwrap_or_else(|p| p.into_inner()))
 }
 
 /// Dua bulat di jalur cepat; `None` = luapan, pembagi 0/-1, atau bukan operator ini (jalur biasa

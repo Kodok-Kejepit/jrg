@@ -1,5 +1,9 @@
 // src/canvas/png_baca.rs — canvas/png_baca.rs — pembaca PNG, tanpa dependensi.
 
+use alloc::format;
+use alloc::string::String;
+use alloc::vec;
+use alloc::vec::Vec;
 use super::png::paeth;
 use crate::kompres::{adler32, crc32, inflate};
 
@@ -26,7 +30,8 @@ pub fn baca(data: &[u8]) -> Result<(usize, usize, Vec<u32>), String> {
         let panjang = u32::from_be_bytes([data[pos], data[pos + 1], data[pos + 2], data[pos + 3]]) as usize;
         let jenis = &data[pos + 4..pos + 8];
         let awal_isi = pos + 8;
-        if awal_isi + panjang + 4 > data.len() {
+        // Tanpa penjumlahan yang bisa meluap: `usize` 32 bit di wasm membuat `16 + 0xFFFF_FFF4 + 4` jadi 4 (AGI-20261201-09).
+        if data.len() - awal_isi < 4 || panjang > data.len() - awal_isi - 4 {
             return Err(format!(
                 "potongan `{}` mengaku {} byte tapi berkasnya sudah habis",
                 String::from_utf8_lossy(jenis), panjang));
@@ -62,10 +67,10 @@ pub fn baca(data: &[u8]) -> Result<(usize, usize, Vec<u32>), String> {
                 if lebar == 0 || tinggi == 0 {
                     return Err("PNG berukuran nol".into());
                 }
-                // Sama seperti panjang frame WebSocket: angkanya datang dari
-                // berkas, jadi ia dibatasi SEBELUM dipakai mengalokasi.
-                if lebar.saturating_mul(tinggi) > 64 * 1024 * 1024 {
-                    return Err(format!("PNG {}x{} terlalu besar", lebar, tinggi));
+                // Angkanya datang dari berkas, jadi dibatasi SEBELUM dipakai mengalokasi, dengan batas yang sama dengan
+                // `Canvas::new` (`MAKS_ELEMEN`): dulu 4× lebih longgar, PNG berpalet 1-bit 8 KB meminta 256 MB (AGI-20261119-11).
+                if (lebar as i128).saturating_mul(tinggi as i128) > super::inti::MAKS_ELEMEN {
+                    return Err(format!("PNG {}x{} terlalu besar (paling banyak {} piksel)", lebar, tinggi, super::inti::MAKS_ELEMEN));
                 }
             }
             j if j == &b"PLTE"[..] => {
@@ -228,7 +233,7 @@ pub fn baca(data: &[u8]) -> Result<(usize, usize, Vec<u32>), String> {
             };
             piksel[y * lebar + x] = warna;
         }
-        std::mem::swap(&mut baris_atas, &mut baris);
+        core::mem::swap(&mut baris_atas, &mut baris);
     }
 
     Ok((lebar, tinggi, piksel))
@@ -241,5 +246,43 @@ fn ambil_indeks(baris: &[u8], x: usize, kedalaman: u8) -> usize {
         4 => ((baris[x / 2] >> if x % 2 == 0 { 4 } else { 0 }) & 0x0F) as usize,
         2 => ((baris[x / 4] >> (6 - 2 * (x % 4))) & 0x03) as usize,
         _ => ((baris[x / 8] >> (7 - (x % 8))) & 0x01) as usize,
+    }
+}
+
+#[cfg(test)]
+mod tes {
+    use super::*;
+
+    /// AGI-20261201-09: panjang potongan raksasa ditolak, juga di target 32 bit (wasm) tempat penjumlahannya dulu meluap.
+    #[test]
+    fn panjang_potongan_raksasa_ditolak() {
+        let g = baca(b"\x89PNG\r\n\x1a\n\xff\xff\xff\xf4IHDR\x00\x00\x00\x00").unwrap_err();
+        assert!(g.contains("mengaku 4294967284 byte"), "{}", g);
+    }
+
+    /// PNG minimal yang cuma memuat IHDR: pemeriksaan ukuran terjadi sebelum bagian lain dibaca.
+    fn cuma_ihdr(lebar: u32, tinggi: u32) -> Vec<u8> {
+        let mut ihdr = Vec::new();
+        ihdr.extend_from_slice(&lebar.to_be_bytes());
+        ihdr.extend_from_slice(&tinggi.to_be_bytes());
+        ihdr.extend_from_slice(&[1, 3, 0, 0, 0]);
+        let mut potongan = b"IHDR".to_vec();
+        potongan.extend_from_slice(&ihdr);
+        let mut o = vec![0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a];
+        o.extend_from_slice(&13u32.to_be_bytes());
+        o.extend_from_slice(&potongan);
+        o.extend_from_slice(&crc32(&potongan).to_be_bytes());
+        o
+    }
+
+    /// AGI-20261119-11: batas piksel PNG sama dengan `Canvas::new`, bukan 4× lebih longgar.
+    #[test]
+    fn ukuran_png_dibatasi_seperti_canvas_new() {
+        let galat = baca(&cuma_ihdr(8192, 4096)).unwrap_err();
+        assert!(galat.contains("terlalu besar") && galat.contains("paling banyak 16777216"), "{galat}");
+        // Persis di batas lolos pemeriksaan ukuran (gagal belakangan karena tak ada data gambar, bukan karena ukuran).
+        let galat = baca(&cuma_ihdr(4096, 4096)).unwrap_err();
+        assert!(!galat.contains("terlalu besar"), "{galat}");
+        assert!(baca(&cuma_ihdr(67_108_864, 1)).unwrap_err().contains("terlalu besar"));
     }
 }

@@ -4,6 +4,7 @@
 
 pub mod bangun;
 pub mod periksa;
+pub mod pilih;
 pub mod turun;
 
 use std::fmt;
@@ -24,12 +25,17 @@ pub enum Tipe { I, F, L }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum OpL { Tambah, Kurang, Kali, Dan, Atau, Xor, DanBukan, GeserKiri, GeserKanan, Cmp(Banding), Bagi, Sisa }
 
-/// Perbandingan.
+/// Operand kanan `+` atas teks milik VM yang disambung tanpa dibangun: `str(n)` atas bulat native, atau konstanta
+/// teks chunk (alamat `VmValue`-nya).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Kanan { Bulat(Nilai), Konst(i64) }
+
+/// Perbandingan.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Banding { Lt, Le, Gt, Ge, Eq, Ne }
 
 /// Operasi dua operand. `I*` atas bulat, `F*` atas pecahan; perbandingan menghasilkan bulat 0/1.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Biner {
     /// Tambah, kurang, kali bulat dengan luapan 64 bit dijaga.
     ITambah, IKurang, IKali,
@@ -43,6 +49,8 @@ pub enum Biner {
     ICmp(Banding),
     FTambah, FKurang, FKali, FBagi,
     FCmp(Banding),
+    /// Bulat (kiri) lawan pecahan (kanan), tepat di atas 2^53 (`interpreter::banding_bulat_pecahan`).
+    BFCmp(Banding),
 }
 
 /// Operasi satu operand.
@@ -82,6 +90,10 @@ pub struct Keadaan {
     pub maya: Vec<Maya>,
 }
 
+/// Isi native paling banyak per bayangan: `turun::wujud` menulisnya ke slot 8 × ini byte, dan `wujud_varian`
+/// membaca sebanyak payload/field-nya (AGI-20261119-34: dulu slot 64 byte, payload 9+ terbaca melewatinya).
+pub(crate) const MAKS_MUATAN: usize = 16;
+
 /// Varian di posisi `pos` yang isi stack VM-nya mungkin basi (bayangan varian, JIR-3b): penanda `tag` (indeks
 /// `TabelVarian` di `tabel`), payload `muatan` (bit `pecahan` = pecahan), basi kalau bit penandanya ada di `basi`.
 #[derive(Clone, Debug, PartialEq)]
@@ -113,7 +125,7 @@ pub enum Inst {
     Undi { hasil: Nilai },
     /// Panggilan langsung ke callee bulat `Rencana::callee[callee]` (`tanda_tangan_bulat`). Callee yang belum mulai
     /// (`ULANG`) = deopt di `di` (VM yang memanggil); callee yang deopt = deopt di `sesudah` (VM melanjutkan callee-nya).
-    Panggil { hasil: Nilai, callee: usize, args: Vec<Nilai>, di: Keadaan, sesudah: Keadaan },
+    Panggil { hasil: Nilai, callee: usize, args: Vec<Nilai>, di: Keadaan, sesudah: Keadaan, dasar: Option<Dasar> },
     /// Lokal `lokal` milik VM disalin (`lambat::muat`) atau dipindah (`lambat::ambil`, lokal yang mati sesudahnya)
     /// ke posisi `ke`.
     Muat { lokal: usize, ke: usize, pindah: bool },
@@ -131,11 +143,13 @@ pub enum Inst {
     /// Posisi `pos` milik VM dibuka jadi angka berkode jenis `kode` (`lambat::buka`); jenis lain = deopt spekulasi.
     Buka { hasil: Nilai, pos: usize, kode: i32, jaga: Jaga },
     /// Fungsi bawaan `fungsi` atas `argc` argumen di puncak (`lambat::bawaan`, `argc` membawa bit `BAWAAN_POLOS`),
-    /// hasilnya milik VM di posisi callee; galat = `GAGAL`. Tumpahan seperti `Langkah`.
-    Bawaan { ip: usize, jenis: i64, t: usize, argc: i64, fungsi: i64, isi: Vec<(usize, Nilai)>, taruh: Vec<(usize, i64)> },
+    /// hasilnya milik VM di posisi callee; galat = `GAGAL`. `sumber` tak kosong: argumen bawaan polos dipinjam dari
+    /// lokal (`pos << 1`) atau konstanta (`alamat | 1`), tidak disalin ke posisinya (`lambat::bawaan_sumber`).
+    Bawaan { ip: usize, jenis: i64, t: usize, argc: i64, fungsi: i64, isi: Vec<(usize, Nilai)>, taruh: Vec<(usize, i64)>, sumber: Vec<i64> },
     /// Operator atas dua operand yang bukan dua angka native (`lambat::biner`, `tambah_nilai` untuk `+`): hasil
-    /// aritmetika milik VM, hasil banding 0/1 di `hasil`; galat = `GAGAL`.
-    BinerVm { hasil: Option<Nilai>, tambah: bool, ip: usize, jenis: i64, t: usize, isi: Vec<(usize, Nilai)>, taruh: Vec<(usize, i64)> },
+    /// aritmetika milik VM, hasil banding 0/1 di `hasil`; galat = `GAGAL`. `kanan`/`kiri` (bukan 0): operand `+`
+    /// yang belum ditulis ke stack VM — kanan `str(n)`/konstanta, kiri alamat konstanta teks (`lambat::tambah_kanan`).
+    BinerVm { hasil: Option<Nilai>, tambah: bool, ip: usize, jenis: i64, t: usize, isi: Vec<(usize, Nilai)>, taruh: Vec<(usize, i64)>, kanan: Option<Kanan>, kiri: i64 },
     /// Tangkapan ke-`idx` ke posisi `ke` (`lambat::muat_upval`); bukan closure = deopt.
     MuatUpval { idx: usize, ke: usize, jaga: Jaga },
     /// Puncak `dari` ke tangkapan ke-`idx` (`lambat::simpan_upval`); bukan closure = deopt.
@@ -202,7 +216,7 @@ pub enum Inst {
 
 /// Pembantu `lambat` yang dipanggil lewat `Inst::Pembantu`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Pb { Field, Pola, PolaLokal, Payload, PayloadLokal, MuatGlobal, SimpanGlobal, Indeks, Baca, BacaPecahan, Tulis, JenisSama, PayloadJenisSama, PayloadPanjang, Karakter, KarakterLokal, PayloadAngkaLokal, FieldLokal }
+pub enum Pb { Field, Pola, PolaLokal, Payload, PayloadLokal, MuatGlobal, SimpanGlobal, Indeks, Baca, BacaPecahan, Tulis, JenisSama, PayloadJenisSama, PayloadPanjang, Karakter, KarakterLokal, PayloadAngkaLokal, FieldLokal, BukaStruktur }
 
 /// Argumen `Inst::Pembantu`: konstanta 64/32 bit atau isi native (bit `i64`).
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -216,13 +230,18 @@ pub enum Uji { BukanNol, Sama(i64), Negatif }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Hasil { Bulat, Bool, Pecahan }
 
+/// Struct berbayangan yang dikembalikan sebuah callee: alamat `SitusBangun`-nya, slot pecahan, dan isi field-nya urut bentuk.
+#[derive(Clone, Debug, PartialEq)]
+pub struct BayangKembali { pub situs: i64, pub apung: u64, pub isi: Vec<Nilai> }
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum Akhir {
     Lompat { ke: Blok, args: Vec<Nilai> },
     Cabang { kondisi: Nilai, ya: Blok, ya_args: Vec<Nilai>, tidak: Blok, tidak_args: Vec<Nilai> },
     Kembali { nilai: Nilai, hasil: Hasil },
-    /// Hasil milik VM di posisi `pos` (`BERHASIL_NILAI`).
-    KembaliNilai { pos: usize },
+    /// Hasil milik VM di posisi `pos` (`BERHASIL_NILAI`). `bayang` = hasilnya struct berbayangan yang belum dibangun:
+    /// penyisip meneruskannya sebagai bayangan tanpa membangunnya (penurun biasa menuliskannya dulu lewat `Wujud`).
+    KembaliNilai { pos: usize, bayang: Option<Box<BayangKembali>> },
     /// `ReturnNil` (`BERHASIL_UNIT`).
     KembaliUnit,
     /// Titik keluar: VM menjalankan instruksi `keadaan.ip`.
@@ -240,6 +259,35 @@ pub struct DataBlok {
     pub params: Vec<Nilai>,
     pub inst: Vec<Inst>,
     pub akhir: Option<Akhir>,
+}
+
+/// Kasus dasar callee bulat di awal badannya (`if a[param] <op> k { return .. }`): pemanggil memeriksanya sendiri dan
+/// tidak memanggil kalau kena (`penjaga_dasar`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Dasar { pub param: usize, pub op: Banding, pub k: i64, pub hasil: HasilDasar }
+
+/// Yang dikembalikan kasus dasar: parameter ke-n, atau konstanta.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HasilDasar { Param(usize), Konst(i64) }
+
+/// Kasus dasar `f` (`Dasar`) dari bytecode-nya: `LoadLocal p; IntImm k; <banding>; JumpFalse; (LoadLocal q | IntImm m);
+/// Return`, dengan p dan q parameter. Bentuk lain: `None`.
+pub fn penjaga_dasar(f: &crate::vm::value::VmFunction) -> Option<Dasar> {
+    use crate::vm::opcode::OpCode::*;
+    let c = &f.chunk.code;
+    let n = f.arity as usize;
+    if c.len() < 6 || f.is_closure || f.variadic { return None; }
+    let param = match c[0].op { LoadLocal | LokalHitung if (c[0].arg as usize) < n => c[0].arg as usize, _ => return None };
+    if c[1].op != IntImm { return None; }
+    let k = c[1].arg as i32 as i64;
+    let op = match c[2].op { Lt => Banding::Lt, Le => Banding::Le, Gt => Banding::Gt, Ge => Banding::Ge, Eq => Banding::Eq, Ne => Banding::Ne, _ => return None };
+    if c[3].op != JumpFalse || c[5].op != Return { return None; }
+    let hasil = match c[4].op {
+        LoadLocal | LokalHitung if (c[4].arg as usize) < n => HasilDasar::Param(c[4].arg as usize),
+        IntImm => HasilDasar::Konst(c[4].arg as i32 as i64),
+        _ => return None,
+    };
+    Some(Dasar { param, op, k, hasil })
 }
 
 /// Satu titik masuk yang dikompilasi.
@@ -313,7 +361,7 @@ impl fmt::Display for Fungsi {
                     Inst::Pilih { hasil, jika, ya, tidak } => writeln!(f, "  {hasil} = pilih {jika} ? {ya} : {tidak}")?,
                     Inst::JagaJika { kondisi, jaga: j } => writeln!(f, "  jaga {kondisi}{}", jaga(&Some(j.clone())))?,
                     Inst::Undi { hasil } => writeln!(f, "  {hasil} = undi")?,
-                    Inst::Panggil { hasil, callee, args, di, sesudah } =>
+                    Inst::Panggil { hasil, callee, args, di, sesudah, .. } =>
                         writeln!(f, "  {hasil} = panggil #{callee}({}) ulang {di} deopt {sesudah}", daftar(args))?,
                     Inst::Muat { lokal, ke, pindah } => writeln!(f, "  {} lokal {lokal} -> {ke}", if *pindah { "ambil" } else { "muat" })?,
                     Inst::Simpan { ke, dari, nilai, kode, buang } =>
@@ -324,9 +372,10 @@ impl fmt::Display for Fungsi {
                     Inst::Langkah { ip, t, tumpah, sesudah, isi, taruh, .. } =>
                         writeln!(f, "  langkah VM @{ip} t {t} tumpah {tumpah} -> {sesudah} isi {:?} taruh {}", isi, taruh.len())?,
                     Inst::Buka { hasil, pos, kode, jaga: j } => writeln!(f, "  {hasil} = buka {pos} (kode {kode}){}", jaga(&Some(j.clone())))?,
-                    Inst::Bawaan { ip, t, argc, isi, .. } => writeln!(f, "  bawaan @{ip} t {t} argc {argc:#x} isi {isi:?}")?,
-                    Inst::BinerVm { hasil, tambah, ip, isi, .. } =>
-                        writeln!(f, "  {}biner-vm{} @{ip} isi {isi:?}", hasil.map_or(String::new(), |h| format!("{h} = ")), if *tambah { " +" } else { "" })?,
+                    Inst::Bawaan { ip, t, argc, isi, sumber, .. } => writeln!(f, "  bawaan @{ip} t {t} argc {argc:#x} isi {isi:?} sumber {sumber:?}")?,
+                    Inst::BinerVm { hasil, tambah, ip, isi, kanan, kiri, .. } =>
+                        writeln!(f, "  {}biner-vm{} @{ip} isi {isi:?}{}{}", hasil.map_or(String::new(), |h| format!("{h} = ")), if *tambah { " +" } else { "" },
+                            if *kiri != 0 { " kiri konstanta" } else { "" }, kanan.map_or(String::new(), |k| format!(" kanan {k:?}")))?,
                     Inst::MuatUpval { idx, ke, jaga: j } => writeln!(f, "  muat tangkapan {idx} -> {ke}{}", jaga(&Some(j.clone())))?,
                     Inst::SimpanUpval { idx, dari, nilai, .. } =>
                         writeln!(f, "  simpan {dari}{} -> tangkapan {idx}", nilai.map_or(String::new(), |v| format!("={v}")))?,
@@ -354,7 +403,8 @@ impl fmt::Display for Fungsi {
                 Some(Akhir::Cabang { kondisi, ya, ya_args, tidak, tidak_args }) =>
                     writeln!(f, "  cabang {kondisi} ? {ya}({}) : {tidak}({})", daftar(ya_args), daftar(tidak_args))?,
                 Some(Akhir::Kembali { nilai, hasil }) => writeln!(f, "  kembali {nilai} ({hasil:?})")?,
-                Some(Akhir::KembaliNilai { pos }) => writeln!(f, "  kembali posisi {pos}")?,
+                Some(Akhir::KembaliNilai { pos, bayang: None }) => writeln!(f, "  kembali posisi {pos}")?,
+                Some(Akhir::KembaliNilai { pos, bayang: Some(b) }) => writeln!(f, "  kembali posisi {pos} (struct berbayangan: {})", daftar(&b.isi))?,
                 Some(Akhir::KembaliUnit) => writeln!(f, "  kembali ()")?,
                 Some(Akhir::CabangVm { ip, tujuan, .. }) => writeln!(f, "  cabang-vm @{ip} ? {}({}) : {}({})",
                     tujuan[0].0, daftar(&tujuan[0].1), tujuan[1].0, daftar(&tujuan[1].1))?,

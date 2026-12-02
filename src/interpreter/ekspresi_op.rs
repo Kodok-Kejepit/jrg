@@ -291,11 +291,20 @@ impl Interpreter {
             // dianggap tidak sebanding — `[1, 2.5, 0]` adalah daftar angka
             // biasa yang wajar diurutkan.
             (Value::Int(_) | Value::Float(_), Value::Int(_) | Value::Float(_)) => {
-                let fa = match a { Value::Int(v) => *v as f64, Value::Float(v) => *v, _ => unreachable!() };
-                let fb = match b { Value::Int(v) => *v as f64, Value::Float(v) => *v, _ => unreachable!() };
-                // NaN tidak punya urutan terhadap apa pun — bukan "sama".
-                fa.partial_cmp(&fb)
+                // NaN tidak punya urutan terhadap apa pun — bukan "sama"; bulat lawan pecahan TEPAT.
+                match (a, b) {
+                    (Value::Int(x), Value::Float(y)) => crate::interpreter::banding_bulat_pecahan(*x, *y),
+                    (Value::Float(x), Value::Int(y)) => crate::interpreter::banding_bulat_pecahan(*y, *x).map(|o| o.reverse()),
+                    (Value::Float(x), Value::Float(y)) => x.partial_cmp(y),
+                    _ => unreachable!(),
+                }
             }
+            // `Option` berurutan seperti Rust: `None` < `Some`, lalu isinya (keputusan pemilik 2026-12-02).
+            (Value::Enum { type_name: ta, variant: va, payload: pa }, Value::Enum { type_name: tb, variant: vb, payload: pb })
+                if ta == "Option" && tb == "Option" => match (pa, pb) {
+                    (Some(x), Some(y)) if va == "Some" && vb == "Some" => Self::cmp_values(x, y),
+                    _ => Some((va == "Some").cmp(&(vb == "Some"))),
+                },
             // Array dibandingkan leksikografis, elemen per elemen.
             (Value::Array(x), Value::Array(y)) => {
                 for (ex, ey) in x.iter().zip(y.iter()) {
@@ -511,8 +520,8 @@ impl Interpreter {
         let r = match (&a, &b) {
             (Value::Int(x),   Value::Int(y))   => Some(x.cmp(y)),
             (Value::Float(x), Value::Float(y)) => x.partial_cmp(y),
-            (Value::Int(x),   Value::Float(y)) => (*x as f64).partial_cmp(y),
-            (Value::Float(x), Value::Int(y))   => x.partial_cmp(&(*y as f64)),
+            (Value::Int(x),   Value::Float(y)) => crate::interpreter::banding_bulat_pecahan(*x, *y),
+            (Value::Float(x), Value::Int(y))   => crate::interpreter::banding_bulat_pecahan(*y, *x).map(|o| o.reverse()),
             (Value::Str(x),   Value::Str(y))   => Some(x.cmp(y)),
             (Value::Rune(x),  Value::Rune(y))  => Some(x.cmp(y)),
             // Array dan tuple dibandingkan LEKSIKOGRAFIS — lewat `cmp_values`, definisi
@@ -535,6 +544,16 @@ impl Interpreter {
                 }
                 Some(hasil.unwrap_or_else(|| xs.len().cmp(&ys.len())))
             }
+            // `Option`: `None` < `Some`; dua `Some` dibandingkan lewat isinya, dengan kalimat isinya kalau tak sebanding.
+            (Value::Enum { type_name: ta, variant: va, payload: pa }, Value::Enum { type_name: tb, variant: vb, payload: pb })
+                if ta == "Option" && tb == "Option" => match (pa, pb) {
+                    // Isi yang tak sebanding (termasuk NaN) membatalkan pembandingan, seperti elemen tuple.
+                    (Some(x), Some(y)) if va == "Some" && vb == "Some" => match Self::cmp_values(x, y) {
+                        Some(o) => Some(o),
+                        None => return runtime_err!("{}", crate::interpreter::pesan_banding(&x.type_name(), &y.type_name())),
+                    },
+                    _ => Some((va == "Some").cmp(&(vb == "Some"))),
+                },
             _ => return runtime_err!("{}", crate::interpreter::pesan_banding(
                 &a.type_name(), &b.type_name())),
         };
@@ -601,8 +620,8 @@ impl Interpreter {
         Ok(match (a, b) {
             (Value::Int(x),   Value::Int(y))   => x == y,
             (Value::Float(x), Value::Float(y)) => x == y,
-            (Value::Int(x),   Value::Float(y)) => *x as f64 == *y,
-            (Value::Float(x), Value::Int(y))   => *x == *y as f64,
+            (Value::Int(x),   Value::Float(y)) => crate::interpreter::banding_bulat_pecahan(*x, *y) == Some(std::cmp::Ordering::Equal),
+            (Value::Float(x), Value::Int(y))   => crate::interpreter::banding_bulat_pecahan(*y, *x) == Some(std::cmp::Ordering::Equal),
             (Value::Bool(x),  Value::Bool(y))  => x == y,
             (Value::Rune(x),  Value::Rune(y))  => x == y,
             (Value::Str(x),   Value::Str(y))   => x == y,

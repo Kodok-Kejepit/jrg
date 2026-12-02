@@ -3018,6 +3018,22 @@ fn dependensi_git_tidak_bisa_disisipi() {
     let pusat2 = terbit("lompat", Some(&format!("[dependencies]\nrahasia = {{ path = \"{}\" }}", luar)));
     let (ok, t) = jalan(&a, &["add", "lompat", "--git", &pusat2, "--version", "0.1.0"]);
     assert!(!ok && t.contains("di luar salinan"), "{}", t);
+    // AGI-20261119-23: paket git tidak menarik repositori LOKAL pemakai, dan tautan simbolik di salinannya ditolak.
+    let pusat3 = terbit("tarik", Some(&format!("[dependencies]\nrahasia2 = {{ git = \"{}\" }}", pusat)));
+    let (ok, t) = jalan(&a, &["add", "tarik", "--git", &pusat3, "--version", "0.1.0"]);
+    assert!(!ok && t.contains("repositori lokal"), "{}", t);
+    let pusat4 = terbit("tautan", Some("[dependencies]\n"));
+    let b = akar.join("tautan");
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(akar.join("luar/rahasia/src/main.jrg"), b.join("src/bocor.jrg")).unwrap();
+        git(&b, &["add", "-A"]);
+        git(&b, &["commit", "-qm", "tautan"]);
+        git(&b, &["tag", "v0.2.0"]);
+        git(&b, &["push", "-q", "origin", "v0.2.0"]);
+        let (ok, t) = jalan(&a, &["add", "tautan", "--git", &pusat4, "--version", "0.2.0"]);
+        assert!(!ok && t.contains("tautan simbolik `src/bocor.jrg`"), "{}", t);
+    }
     let _ = std::fs::remove_dir_all(&akar);
 }
 
@@ -3046,6 +3062,12 @@ fn lint_melapor_galat_dan_peringatan() {
     assert!(t.contains("literal bulat `7`") && t.contains("tulis `7.0`"), "{}", t);
     let (ok, _) = jalan(&p, &["lint", "--ketat"]);
     assert!(!ok, "--ketat harus gagal kalau ada peringatan");
+    // #1344 (bahan Cacti 4HTTP2SHELL): SQL dari sambungan data dan `sh -c` berteks data diperingatkan; bentuk aman tidak.
+    std::fs::write(p.join("src/main.jrg"), "package main\n\npub fn main() {\n    let n = \"x\"\n    let db = dok::db_open(\":memory:\")?\n    let _ = dok::db_exec(db, \"SELECT \" + n, [])\n    let _ = dok::db_query(db, \"SELECT ?\", [n])\n    let _ = proses::jalankan(\"sh\", [\"-c\", \"ls \" + n])\n    let _ = proses::jalankan(\"sh\", [\"-c\", \"ls\"])\n    let _ = proses::jalankan(\"ls\", [n])\n}\n").unwrap();
+    let (_, t) = jalan(&p, &["lint"]);
+    assert!(t.contains("SQL ini disusun dari data") && t.contains("main.jrg:6:30"), "{}", t);
+    assert!(t.contains("lewat shell `-c`") && t.contains("main.jrg:8:43"), "{}", t);
+    assert_eq!(t.matches("SQL ini disusun").count() + t.matches("lewat shell").count(), 2, "bentuk aman ikut dituduh:\n{}", t);
     // Lokal yang tidak dibaca (Fase SUBSTR): tangkapan closure, `+=`, bayangan, dan `_x` bukan temuan.
     std::fs::write(p.join("src/main.jrg"), "package main\n\npub fn main() {\n    let a = 1\n    let f = || a + 1\n    var c = 0\n    c += 1\n    let s = 5\n    let s = s + 1\n    let _sengaja = 9\n    let hilang = 10\n    var tulis = [1]\n    tulis[0] = 2\n    let [u, w] = [1, 2]\n    wok(f(), s, u)\n}\n").unwrap();
     let (_, t) = jalan(&p, &["lint"]);

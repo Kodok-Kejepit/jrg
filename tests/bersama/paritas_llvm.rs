@@ -1,6 +1,42 @@
 // Tabel bersama `tests/llvm_parity.rs` dan `tests/jit_parity.rs`; disisipkan lewat `include!`.
 
 const PARITAS_LLVM: &[(&str, &str)] = &[
+    // #1199: bawaan beraritas bebas (`wok`, `eprint`) sebagai nilai mengambil aritas tempat tujuannya, atau satu;
+    // `typeof` nilai fungsi di dalam kotak bertag bertanya ke `@jrg_jenis_fn` (dulu selalu `function`).
+    ("wok sebagai nilai dan typeof fungsi di dalam kotak", "package main\nstruct P { pub n: int }\nimpl P { fn to_string(self) -> string { return \"P#\" + fmt::sprint(self.n) } }\nenum E { A(int) }\nfn g(a) { return a }\npub fn main() {\n arr::each([1, 2], wok)\n let f = wok\n f(P { n: 1 })\n let e: native_fn = wok\n let n = len(env::args())\n let k = 3\n let xs = [n > 99 $ 0 : |a| a + k, n > 99 $ 0 : g, n > 99 $ 0 : E::A, n > 99 $ 0 : wok, e]\n for _, x in xs { wok(typeof(x)) }\n}\n"),
+    // #1195: operator awalan `!`/`~` milik pemakai (dulu cuma `-`), `var` modul tanpa nilai awal mendapat nilai nol
+    // tipenya, array panjang tetap di dalam tuple `var` boleh ditulis array lain panjang — dulu tiga-tiganya ditolak.
+    ("operator awalan milik pemakai, var modul bernilai nol, array di tuple var", "package main\nstruct P { pub n: int }\nimpl P { fn bit_not(self) -> int { return 0 - self.n }\nfn not(self) -> string { return \"bukan\" }\nfn neg(self) -> P { return P { n: self.n * 2 } } }\nvar G: [2]int\nvar H: f64\nvar S: string\npub fn main() {\n let p = P { n: 3 }\n wok(~p, !p, (-p).n)\n G[0] = 4\n wok(G, H, len(S))\n var t = (1, [2, 3])\n var u = t\n u.1 = [0]\n u[-1] = u[-1] + [4, 5]\n wok(t, u)\n var w = ([1], \"x\")\n w.0 = w.0 + [5]\n wok(w)\n}\n"),
+    // #1194: pola tuple atas nilai bertag (`match`, `let`, `case let` di `select`) — dulu ditolak saat kompilasi; bentuk
+    // lain di instans monomorf (`f(7)` dari `fn f(x)` yang juga menerima tuple) tidak cocok, bukan ditolak.
+    ("pola tuple atas nilai bertag", "package main\nfn cek(x) {\n match x {\n  (a, 5) => wok(\"lima\", a),\n  (a, (b, c)) => wok(\"sarang\", a, b, c),\n  (a, b, c) => wok(\"tiga\", a, c),\n  _ => wok(\"lain\", x),\n }\n}\nfn f(x) { match x { (a, 5) => wok(\"f lima\", a), _ => wok(\"f lain\", x) } }\npub fn main() {\n let n = len(env::args())\n let xs = [n > 99 $ 0 : (1, 5), n > 99 $ 0 : (\"x\", (2, \"y\")), n > 99 $ 0 : (1, 2, 3), n > 99 $ 0 : (1, 2), n > 99 $ (1, 1) : 7]\n for _, x in xs { cek(x) }\n f((3, 5))\n f(7)\n let (p, q) = n > 99 $ 0 : (\"u\", 9)\n wok(p, q)\n let ch = Chan::new(1)\n ch <- xs[0]\n select { case let (a, 5) = <-ch: { wok(\"select\", a) } }\n}\n"),
+    // #1193: struct menyeberang jembatan membawa field privatnya (`\u{1}privat`) — `dok::render` dulu membacanya dari
+    // biner LLVM; kebuntuan menunggu channel di dalam `tangkap` jadi `Err`; `?` atas enum program gagal saat jalan.
+    ("dok::render tidak membaca field privat lewat jembatan", "package main\nstruct Induk { rahasia: string, pub a: int }\nstruct Anak : Induk { pub b: int }\nstruct Akun { pub nama: string, sandi: string }\nimpl Akun { fn r(self) { wok(dok::render(\"{{ nama }}-{{ sandi }}\", self)) } }\npub fn main() {\n let a = Akun { nama: \"budi\", sandi: \"rahasia\" }\n a.r()\n wok(dok::render(\"{{ a.sandi }}|{{ a.nama }}\", dict { a: a }))\n wok(dok::render(\"{{ rahasia }}|{{ a }}|{{ b }}\", Anak { rahasia: \"R\", a: 1, b: 2 }))\n}\n"),
+    ("kebuntuan channel di dalam tangkap jadi Err", "package main\npub fn main() {\n let ch2 = Chan::new(0)\n let r2 = tangkap(|| { ch2.send(99) })\n wok(r2.is_err())\n wok(ch2.try_recv())\n let ch1 = Chan::new(0)\n let r1 = tangkap(|| { <-ch1 })\n wok(r1.is_err(), ch1.try_send(5))\n}\n"),
+    ("? atas enum program gagal saat jalan", "package main\nenum Status { Ok, Err(string) }\nfn f() { let x = Status::Err(\"c\")?\n return 1 }\npub fn main() {\n match tangkap(|| f()) { Result::Ok(v) => wok(\"ok\", v), Result::Err(g) => wok(\"err\", g.pesan) }\n}\n"),
+    // #1192: dulu di `BELUM_DIDUKUNG_LLVM` — potongan array di dalam nilai bertag (isi dari lukisan tagnya), larik
+    // fungsi bawaan berbeda tipe hasil (hasilnya bertag lewat adaptor), `struct Galat` milik program di samping `tangkap`.
+    ("potongan array di dalam nilai bertag", "package main\npub fn main() {\n let v = len(env::args()) > 99 $ 5 : [1, 2, 3]\n wok(v[0:2], v[1:], v[:0], v[-1:])\n let w = len(env::args()) > 99 $ 5 : [\"a\", \"b\", \"c\"]\n wok(w[-2:])\n let x = len(env::args()) > 99 $ 5 : [[1], [2, 3]]\n wok(x[1:], typeof(x[0:1]))\n}\n"),
+    ("larik fungsi bawaan berbeda tipe hasil", "package main\npub fn main() {\n let hs = [len, typeof]\n wok(hs[0](\"abc\"), hs[1](\"abc\"))\n}\n"),
+    ("struct Galat milik program di samping rekaman tangkap", "package main\nstruct Galat { kode: int }\npub fn main() {\n let r = tangkap(|| { panik(\"x\") })\n match r { Err(g) => wok(g.pesan, g.baris, g.kolom, typeof(g)), Ok(_) => wok(0) }\n wok(Galat { kode: 3 })\n}\n"),
+    // AGI-20261119-37 (#1178): `json::` melihat apa yang dilihat kode di luar tipenya; LLVM dulu membocorkan field
+    // privat lewat `keys`/`values`/`get`. Di dalam method tipenya sendiri `dict { ...self }` tetap membawa semuanya.
+    ("json:: dan sebar ke dict atas struct berfield privat", r#"package main
+struct V { pub o: string, s: string }
+impl V {
+    fn baru() -> V { V { o: "a", s: "rahasia" } }
+    fn isi(self) { dict { ...self } }
+}
+fn bikin() -> V { V { o: "b", s: "dari fungsi" } }
+pub fn main() {
+    let v = V::baru()
+    wok(json::keys(v), json::values(v), json::get(v, "o"), json::has(v, "o"), json::get(v, "zz"))
+    wok(v.isi(), bikin().o)
+    match bikin() { V { s: x, o: _ } => wok("pola satu berkas:", x) }
+    wok(V { o: "c", ...v }.isi())
+}
+"#),
     // Deteksi kebuntuan (2026-11-18) TIDAK boleh menuduh yang cuma lambat: tidur dan kerja lebih lama dari tenggangnya.
     ("bukan kebuntuan: goroutine tidur lalu mengirim, Future yang lama", r#"package main
 pub fn main() {
@@ -30,6 +66,84 @@ pub fn main() {
     wok(u[a:] == (8,), u[0:a] == (7,))
     wok(len(t[a:b]), len(t[a:a]), len(u[a:]), len(t[b:]))
 }
+"#),
+    // AGI-20261118-11 (#1071): badan loop yang menyimpan ke luar putaran dulu dianggap "bersih", arena dipulihkan dan
+    // nilainya tertimpa (SIGSEGV, pesan channel tertimpa). Sekarang batas rentang, default parameter dan method diperiksa.
+    ("arena: batas rentang yang menyimpan ke luar putaran", r#"package main
+
+var log: []string = []
+
+fn bocor(i: int) -> int {
+    let s = "iter_" + str(i) + "_aman"
+    log = arr::push(log, s)
+    return 1
+}
+
+pub fn main() {
+    var n = 0
+    while n < 5 {
+        for _ in 0..bocor(n) {
+            let sampah = "XXXXXXXXXXXX_" + str(n)
+            let _ = len(sampah)
+        }
+        n += 1
+    }
+    for i, s in log {
+        wok(i, s)
+    }
+}
+"#),
+    ("arena: nilai default parameter yang menyimpan ke luar putaran", r#"package main
+
+var log: []string = []
+
+fn catat(k: int) -> int {
+    let s = "def_" + str(k)
+    log = arr::push(log, s)
+    return k
+}
+
+fn f(x: int = catat(99)) -> int {
+    return x
+}
+
+pub fn main() {
+    var n = 0
+    while n < 4 {
+        let r = f()
+        let sampah = "YYYYYYYYYYYY_" + str(n)
+        let _ = len(sampah) + r
+        n += 1
+    }
+    for i, s in log {
+        wok(i, s)
+    }
+}
+"#),
+    ("arena: send ke channel luar lewat alias lokal", r#"pub fn main() {
+    let ch = make_chan(string, 10)
+    var n = 0
+    while n < 5 {
+        let local_ch = ch
+        let s = "chan_" + str(n) + "_msg"
+        local_ch.send(s)
+        let sampah = "ZZZZZZZZZZZZZ_" + str(n)
+        let _ = len(sampah)
+        n += 1
+    }
+    for i in 0..5 {
+        wok(i, <-ch)
+    }
+}
+"#),
+    ("? meneruskan Err sejenis dan lewat map_err", r#"package main
+fn a() -> Result<int, string> { return Err("x") }
+fn b() -> Result<int, string> { let v = a()?
+ return Ok(v + 1) }
+fn n() -> Result<int, int> { return Err(42) }
+fn m() -> Result<int, string> { let v = n().map_err(|e| "kode " + str(e))?
+ return Ok(v) }
+pub fn main() { wok(b(), m()) }
 "#),
     // K6 (2026-11-18): `json::merge` antara struct dan dict yang muat di tata letak struct-nya.
     ("json::merge struct dan dict", r#"package main
@@ -366,7 +480,7 @@ pub fn main() { let t = (1, 2)
  wok(typeof(k), k, len(k), k == t[0:0])
  wok(t[2:], t[:0]) }"#),
     ("sebar ke literal dict: basis struct dan dict berjenis lain", r#"package main
-struct Q { a: int, b: int = 3 }
+struct Q { pub a: int, pub b: int = 3 }
 pub fn main() { wok(dict { a: 9, ...Q { a: 1 } }, dict { z: "t", ...Q { a: 1 } })
  let d = dict { a: 1 }
  wok(dict { s: "x", ...d }, dict::merge(d, {"a": "y"}))
@@ -883,6 +997,10 @@ pub fn main() {
     wok(dok::db_query(db, "SELECT CAST(x'ff41' AS TEXT) AS rusak"))
     wok(dok::db_query(db, "SELECT CAST(CAST(x'ff41' AS TEXT) AS BLOB) AS rusak"))
     dok::db_close(db)
+    let d16 = dok::db_open(":memory:").unwrap()
+    dok::db_exec(d16, "PRAGMA encoding = 'UTF-16le'", []).unwrap()
+    wok(dok::db_query(d16, "SELECT x'41004200' AS b, 'é' AS t"))
+    dok::db_close(d16)
 }
 "#),
     ("dok: tcp_recv tidak membelah karakter, pintu byte TCP dan UDP", r#"package main
@@ -3789,8 +3907,8 @@ fn main() {
     // Fase SEBAR-VARIAN (#975): sebar di literal varian ber-field dari struct atau varian enum yang sama.
     ("sebar di literal varian: dari struct dan varian enum", r#"package main
 enum E { V { a: int, b: int }, W { a: int }, U, T(int), X { z: string } }
-struct P { a: int, b: int }
-struct Q { a: int }
+struct P { pub a: int, pub b: int }
+struct Q { pub a: int }
 fn ambil(e: E) -> E { E::V { a: 7, ...e } }
 pub fn main() {
     let x = E::V { a: 1, b: 2 }
@@ -4965,6 +5083,1516 @@ pub fn main() {
     let r = [a]
     a = [0]
     wok(a, r)
+}
+"#),
+    ("penugasan banyak sasaran: tempat `[..]`/`.f` dicari sesudah semua sisi kanan (AGI-20261120-21)", r#"
+struct P { pub x: int, pub y: string }
+fn main() {
+    var arr = [1, 2]
+    var i = 0
+    arr[i], arr[i] = { i = 1; 10 }, 20
+    wok(arr, i)
+    var j = 0
+    var b = [0, 0, 0]
+    j, b[j] = 2, 7
+    wok(b, j)
+    var p = P { x: 1, y: "a" }
+    var d = {"k": 1}
+    p.x, p.y, d["k"] = p.x + 5, "b" + p.y, d["k"] * 3
+    wok(p.x, p.y, d)
+    var a = [1, 2, 3]
+    a[0], a[2] = a[2], a[0]
+    wok(a)
+}
+"#),
+    ("JSON dan jembatan atas nilai bersarang 20 ribu tingkat (AGI-20261118-04)", r#"
+pub fn main() {
+    var a = json::parse("1")
+    var i = 0
+    while i < 20000 { a = [a]; i = i + 1 }
+    wok(len(json::stringify(a)), len(json::pretty(a, 0)), len(dok::json_encode(a)))
+    var d = {"x": [1, {"y": "z"}], "k": 2.5}
+    wok(json::pretty(d, 2), json::stringify([d, []]))
+}
+"#),
+    ("JSON dan jembatan atas nilai bersarang 8 ribu tingkat di goroutine (AGI-20261118-04)", r#"
+pub fn main() {
+    let ch = make_chan(int, 1)
+    spawn |ch: chan int| {
+        var b = json::parse("1")
+        var j = 0
+        while j < 8000 { b = [b]; j = j + 1 }
+        ch <- len(json::stringify(b)) + len(dok::json_encode(b)) + len(dok::escape_html(b))
+    }
+    wok(<- ch)
+}
+"#),
+    ("fs::ls/fs::walk atas nama berkas berbaris baru (AGI-20261119-29)", r#"
+fn main() {
+    let d = fs::join(fs::temp_dir(), "jrg_nl_" + str(rand::int(0, 1000000000)))
+    fs::mkdir(d + "/sub")
+    fs::write(d + "/sub/a\n..", "x")
+    fs::write(d + "/sub/b\nx.txt", "y")
+    fs::write(d + "/sub/biasa.txt", "z")
+    let isi = fs::ls(d + "/sub")
+    wok(len(isi), len(fs::walk(d + "/sub")), arr::contains(isi, "a\n.."))
+    for _, n in isi { fs::delete(d + "/sub/" + n) }
+    fs::rmdir(d + "/sub")
+    fs::rmdir(d)
+}
+"#),
+    ("memo jumlah karakter fungsi dibuang saat arena putaran dipulihkan (AGI-20261119-50)", r#"
+fn test_utf8_lalu_ascii() {
+    var i = 0
+    while i < 2 {
+        let s = if i == 0 { "a" + "日" } else { "ab" + "cd" }
+        wok("utf8_first:", i, "s:", s, "len:", len(s))
+        i = i + 1
+    }
+}
+
+fn test_ascii_lalu_utf8() {
+    var j = 0
+    while j < 2 {
+        let s = if j == 0 { "ab" + "cd" } else { "a" + "日" }
+        let n = len(s)
+        let c1 = int(s[1])
+        let c2 = if n > 2 { int(s[2]) } else { -1 }
+        let c3 = if n > 3 { int(s[3]) } else { -1 }
+        wok("ascii_first:", j, "s:", s, "len:", n, "c1:", c1, "c2:", c2, "c3:", c3)
+        j = j + 1
+    }
+}
+fn main() { test_utf8_lalu_ascii()
+ test_ascii_lalu_utf8() }
+"#),
+    ("indeks hash dict yang lahir di putaran berarena tidak ikut dilepas (AGI-20261119-28)", r#"
+fn main() {
+    let d = {
+        "k0": 0, "k1": 1, "k2": 2, "k3": 3, "k4": 4,
+        "k5": 5, "k6": 6, "k7": 7, "k8": 8, "k9": 9
+    }
+    var sum = 0
+    for i in 0..3 {
+        if i == 1 {
+            let spray = str::repeat("A", 512)
+            sum = sum + str::len(spray)
+        }
+        sum = sum + d["k5"]
+    }
+    wok("sum:", sum)
+}
+"#),
+    ("for ..= sampai batas atas tipe, indeks rentang sempit, konversi atas struct bertag (AGI-20261119-47)", r#"
+struct T { pub a: int }
+fn coba(f) { match tangkap(f) { Ok(v) => wok("ok", v), Err(g) => wok("err", g.pesan) } }
+fn main() {
+    var n = 0
+    for i, v in (250 as u8)..=(255 as u8) { n = n + 1 }
+    wok(n)
+    var m = 0
+    for v in 9223372036854775805..=9223372036854775807 { m = m + 1 }
+    wok(m)
+    var akhir = 0
+    for i, v in (-100 as i8)..(100 as i8) { akhir = i }
+    wok(akhir, typeof(akhir))
+    for i, v in 3..=5 { wok(i, v) }
+    let xs = [T { a: 1 }, 5]
+    coba(|| int(xs[0]))
+    coba(|| float(xs[0]))
+}
+"#),
+    ("i128 MIN / -1, {:.N} atas bulat lebar, geseran tak bertanda yang besar (AGI-20261119-49)", r#"
+fn coba(f) { match tangkap(f) { Ok(v) => wok("ok", v), Err(g) => wok("err", g.pesan) } }
+fn main() {
+    let m: i128 = (-9223372036854775807 as i128) - 1
+    let besar: i128 = (9223372036854775807 as i128) * 16
+    let n1: i128 = -1 as i128
+    coba(|| m / n1)
+    coba(|| (3 as u8) ** (4 as u8))
+    coba(|| str::format("{:.2}", besar))
+    coba(|| str::format("{:.1}", (9223372036854775807 as u64) * 2 + 1))
+    coba(|| (8 as u64) >> ((9223372036854775807 as u64) + 1))
+    coba(|| (8 as u8) >> (200 as u8))
+}
+"#),
+    ("pola menyebut tipenya, batas rentang di luar jangkauan tipe, any/all berhenti di jawaban pasti (AGI-20261120-01)", r#"
+struct A { pub x: int }
+struct B { pub x: int }
+struct C: A { pub y: int = 0 }
+enum EA { Foo(int) }
+enum EB { Foo(int) }
+fn main() {
+    wok(match (A { x: 42 }) { B { x } => "WRONG_B:" + str(x), A { x } => "A:" + str(x) })
+    wok(match EA::Foo(77) { EB::Foo(x) => "WRONG_EB:" + str(x), EA::Foo(x) => "EA:" + str(x) })
+    wok(match (C { x: 1 }) { A { x } => "induk " + str(x), _ => "bukan" })
+    wok(match (250 as u8) { -10..=-1 => "negatif", _ => "lain" })
+    wok(match (5 as u8) { 0..=300 => "dalam", _ => "lain" })
+    wok(match -5.5 { -10..=-1 => "dalam", _ => "lain" })
+    wok(match (-3 as i8) { -5..=-1 => "neg", _ => "lain" })
+    wok([1, 0].any(|x: int| (10 / x) > 0), [0, 1].all(|x: int| if x == 0 { false } else { (10 / (x - 1)) > 0 }))
+}
+"#),
+    ("callback HOF menerima salinan, sort u64 tak bertanda, take di atas 64 bit, get_or eager (AGI-20261120-02)", r#"
+package main
+fn coba(f) { match tangkap(f) { Ok(v) => wok("ok", v), Err(g) => wok("err", g.pesan) } }
+var JEJAK = 0
+fn cadang() { JEJAK = JEJAK + 1; return 0 }
+pub fn main() {
+    let rows = [[1, 2, 3]]
+    rows.each(|mut r: []int| { r[0] = 999 })
+    let rows2 = rows.map(|mut r: []int| { r[1] = 888; return r })
+    wok(rows, rows2)
+    let dicts = [{"a": 1}, {"a": 2}]
+    dicts.each(|mut d| { d["a"] = 777 })
+    wok(dicts)
+    let besar = (9223372036854775807 as u64) * 2 + 1
+    wok(arr::sort([1 as u64, besar, 2 as u64]))
+    let jauh = (9223372036854775807 as i128) * 4
+    coba(|| arr::take([1, 2, 3], jauh))
+    coba(|| arr::take([1, 2, 3], besar))
+    wok(arr::get_or([10, 20], 0, cadang()), JEJAK)
+}
+"#),
+    ("hasil closure/fungsi yang menyebut tangkapan atau var modul disalin, dict::remove kunci tak ada menjawab dict baru (AGI-20261120-04)", r#"
+package main
+var g_dict = {"a": 1}
+fn ambil_g(flag) {
+    let nol = {"a": 0}
+    return if flag { g_dict } else { nol }
+}
+pub fn main() {
+    let cap_d = {"a": 1}
+    let cap_s = [1, 2]
+    let f1 = || cap_d
+    let f_s = || cap_s
+    let fg = || g_dict
+    var d1 = f1()
+    d1["a"] = 111
+    var cs = f_s()
+    cs[0] = 444
+    var gd = fg()
+    gd["a"] = 222
+    let cap_d2 = {"a": 5}
+    let f2 = || { return cap_d2 }
+    var d2 = f2()
+    d2["a"] = 333
+    var g3 = ambil_g(true)
+    g3["a"] = 555
+    let d5 = {"a": 1}
+    var r5 = dict::remove(d5, "tidak")
+    r5["a"] = 666
+    wok(cap_d, cap_s, g_dict, cap_d2, d5)
+    wok(d1, cs, gd, d2, g3, r5)
+}
+"#),
+    ("math::clamp batas terbalik dan NaN, math::sign tak bertanda, str::is_empty atas array, pesan assert_eq eager (AGI-20261120-05)", r#"
+package main
+var JEJAK = 0
+fn pesan() { JEJAK = JEJAK + 1; return "m" }
+fn coba(f) { match tangkap(f) { Ok(v) => wok("ok", v), Err(g) => wok("err", g.pesan) } }
+pub fn main() {
+    coba(|| math::clamp(5, 10, 0))
+    coba(|| math::clamp(2.5, 3.0, 1.0))
+    coba(|| math::is_nan(math::clamp(math::NAN, 0.0, 1.0)))
+    coba(|| math::clamp(-1.0, 0.0, 1.0))
+    coba(|| math::clamp(7, 0, 5))
+    let besar = (9223372036854775807 as u64) * 2 + 1
+    coba(|| math::sign(besar))
+    coba(|| math::sign(-7 as i8))
+    coba(|| str::is_empty([1, 2]))
+    assert_eq(1, 1, pesan())
+    wok(JEJAK)
+}
+"#),
+    ("enum program bervarian Ok/Err/Some/None bukan Option/Result (AGI-20261120-09)", r#"
+enum Status { Ok, Err(string) }
+enum Choice { Some(int), None }
+fn coba(f) { match tangkap(f) { Result::Ok(v) => wok("ok", v), Result::Err(g) => wok("err", g.pesan) } }
+fn main() {
+    coba(|| typeof(Status::Err("bad")))
+    coba(|| typeof(Choice::Some(42)))
+    coba(|| Status::Ok.is_ok())
+    coba(|| Status::Ok.unwrap(1, 2, 3))
+    coba(|| Status::Ok.map(|x| x))
+    coba(|| Choice::Some(42).map(|x| x + 1))
+    coba(|| Choice::Some(42).unwrap())
+    coba(|| Status::Ok.foo())
+}
+"#),
+    ("struct program bernama Ptr bukan pegangan pustaka lewat jembatan (AGI-20261120-10)", r#"
+package main
+struct Ptr { pub id: int }
+fn coba(f) { match tangkap(f) { Result::Ok(v) => wok("ok", v), Result::Err(g) => wok("err", g.pesan) } }
+pub fn main() {
+    let p = ptr::new(5)
+    coba(|| ptr::get(Ptr { id: 1 }))
+    coba(|| ptr::get(p))
+}
+"#),
+    ("panik milik program tidak menyimpang, kunci literal kembar yang terakhir menang (AGI-20261120-14)", r#"
+package main
+fn panik(m) { wok("panik saya:", m) }
+fn coba(f) { match tangkap(f) { Result::Ok(v) => wok("ok", v), Result::Err(g) => wok("err", g.pesan) } }
+pub fn main() {
+    let x = 5
+    if typeof(x) == "int" { panik("x") }
+    wok("lanjut")
+    let a = [10, 20, 30]
+    let d = {"a": 1, "a": "hello"}
+    wok(d["a"], d)
+}
+"#),
+    ("panik per korutin lewat defer+tangkap, tenggat timeout jenuh, aritas method atas konstruktor (AGI-20261120-08)", r#"
+package main
+fn coba(f) { match tangkap(f) { Result::Ok(v) => wok("ok", v), Result::Err(g) => wok("err", g.baris, g.pesan) } }
+fn bersih() {
+    coba(|| panik("DALAM"))
+}
+fn luar() {
+    defer bersih()
+    panik("LUAR")
+}
+pub fn main() {
+    coba(|| luar())
+    let f = Future::new(|| { time::sleep_ms(50); return 42 })
+    wok(future::timeout(f, 9223372036854775))
+    coba(|| Some(5).unwrap(7))
+    coba(|| (if true { Some(5) } else { None }).is_some(1))
+}
+"#),
+    ("for atas batas bertipe beda, slice yang ditulis badannya, indeks var modul bertag (AGI-20261120-13)", r#"
+package main
+var g = 0
+pub fn main() {
+    var cnt = 0
+    for i in (0 as u8)..(300 as i64) { cnt += 1 }
+    wok("cnt", cnt)
+    var xs: []int = [10, 20, 30]
+    var seen = []
+    for i, v in xs {
+        if i == 0 { xs[1] = 999 }
+        seen = arr::push(seen, v)
+    }
+    wok(seen, xs)
+    g = [1, "x"]
+    g[0] = 99
+    wok(g)
+}
+"#),
+    ("== atas titipan jrgc membandingkan isi, () tidak punya urutan (AGI-20261120-20)", r#"
+fn coba(f) { match tangkap(f) { Result::Ok(v) => wok("ok", v), Result::Err(g) => wok("err", g.pesan) } }
+fn main() {
+    wok(dok::json_decode("{\"x\": 1}").unwrap() == dok::json_decode("{\"x\": 1}").unwrap())
+    wok(dok::json_decode("{\"x\": 1}").unwrap() == dok::json_decode("{\"x\": 2}").unwrap())
+    wok(wokwok::array([1, 2]) == wokwok::array([1, 2]))
+    coba(|| ((), 1) < ((), 2))
+}
+"#),
+    ("argumen dievaluasi sekali dan urut tulis, expect berpesan bukan teks (AGI-20261120-07)", r#"
+package main
+var N = 0
+fn tick(s, v) { N = N + 1; wok("tick", s, N); return v }
+struct S { pub a: int }
+impl S { pub fn make(x) { return S { a: x } } }
+fn coba(f) { match tangkap(f) { Result::Ok(v) => wok("ok", v), Result::Err(g) => wok("err", g.pesan) } }
+pub fn main() {
+    let s = S::make(tick("static", 7))
+    wok(s.a, N)
+    let o: Option<int> = None
+    coba(|| o.expect(123))
+    let r: Result<int, string> = Err("boom")
+    coba(|| r.expect(456))
+    kedua()
+}
+fn free_mix(a: int, b) { return a + b }
+impl S { pub fn mix(self, a: int, b) { return a + b + self.a } }
+fn kedua() {
+    wok(free_mix(tick("free_1", 1), tick("free_2", 2)))
+    let s = S { a: 0 }
+    wok(s.mix(tick("meth_1", 10), tick("meth_2", 20)))
+}
+"#),
+    ("nama fungsi yang dibayangi closure lokal tidak dianggap murni (AGI-20261120-23)", r#"
+package main
+var g = [10, 20]
+fn murni() { return [30] }
+pub fn main() {
+    let murni = || { g[0] = 99
+        return [30] }
+    let h = g + murni()
+    wok(h, g)
+}
+"#),
+    ("sebar array atas nilai bertag (AGI-20261120-23)", r#"
+fn main() {
+ var x = 0
+ x = [1, "a"]
+ wok([0, ...x, 30])
+}
+"#),
+    ("method leluhur menang atas default trait, pengumpul method dikemas (AGI-20261120-22)", r#"
+struct Induk { pub a: int = 1 }
+impl Induk { pub fn sapa(self) -> string { return "dari Induk" } }
+trait Sapa { fn sapa(self) -> string { return "dari trait Sapa" } }
+struct Anak : Induk { pub b: int = 2 }
+impl Sapa for Anak {}
+struct H { pub a: int }
+impl H { pub fn jumlah(self, xs...) -> int { return self.a + len(xs) } }
+fn main() {
+    wok(Anak {}.sapa())
+    let h = H { a: 10 }
+    wok(h.jumlah([10, 20, 30]), h.jumlah(), h.jumlah(1, 2, 3))
+}
+"#),
+    ("str::sub/substring/slice atas nilai bertag (AGI-20261120-24)", r#"
+fn main() {
+ var x = 0
+ x = "halo dunia"
+ wok(str::sub(x, 0, 4), str::substring(x, 5), str::slice(x, 1, 3))
+}
+"#),
+    ("lapis: rotate negatif, sleep_ms NaN, tahun negatif, rand::int rentang lebar (AGI-20261119-43)", r#"
+fn coba(f) { match tangkap(f) { Result::Ok(v) => wok("ok", v), Result::Err(g) => wok("err", g.pesan) } }
+fn main() {
+ coba(|| arr::rotate_left([1, 2, 3], -1))
+ coba(|| arr::rotate_right([1, 2, 3], -1))
+ coba(|| time::sleep_ms(0.0 / 0.0))
+ coba(|| time::format(-62167219200000 - 86400000, "%Y-%m-%d"))
+ let r = rand::int(0, 9223372036854775807)
+ let s = rand::int(-5000000000000000000, 5000000000000000000)
+ wok(r >= 0, s >= -5000000000000000000 && s <= 5000000000000000000)
+}
+"#),
+    ("is_numeric satu definisi, sort satu NaN, jangkauan cap waktu (AGI-20261119-51)", r#"
+fn coba(f) { match tangkap(f) { Result::Ok(v) => wok("ok", v), Result::Err(g) => wok("err", g.pesan) } }
+fn main() {
+    wok(" ".is_numeric(), "1.2.3".is_numeric(), "-".is_numeric(), "-3.5".is_numeric(), " 42 ".is_numeric())
+    wok(str::is_numeric(" "), str::is_numeric("1.2.3"), str::is_numeric("-"))
+    wok(arr::sort([0.0 / 0.0]))
+    coba(|| time::year(9000000000000000))
+    coba(|| time::format(9000000000000000, "%Y"))
+    coba(|| time::hour(-9000000000000000))
+    wok(time::hour(3600000), time::year(8640000000000000))
+}
+"#),
+    ("select: penugasan menulis variabel luar, satu case bertemu select lain, kanal tertutup (AGI-20261119-52)", r#"
+fn tugas() {
+    let ch = Chan::new(1)
+    ch <- 99
+    var x = 0
+    select {
+        case x = <-ch: { wok("di dalam", x) }
+    }
+    wok(x)
+    let d = Chan::new(1)
+    d <- "teks"
+    var s = "awal"
+    var n = 0
+    for i in 0..3 {
+        select {
+            case s = <-d: { n += 1 }
+            default: { n += 10 }
+        }
+    }
+    wok(s, n)
+}
+
+fn coba(f) { match tangkap(f) { Result::Ok(v) => wok("ok", v), Result::Err(g) => wok("err", g.pesan) } }
+fn a() { let ch = Chan::new(1); ch.close(); select { case v := <-ch: { return v } } }
+fn b() { let ch = Chan::new(1); ch.close(); let v = <-ch; return v }
+fn c() { let ch = Chan::new(1); ch.close(); select { case ch <- 1: { return 1 } } }
+fn d() { let ch = Chan::new(1); ch.close(); ch <- 1; return 1 }
+fn tutup() { coba(a); coba(b); coba(c); coba(d) }
+
+fn main() {
+    tugas()
+    tutup()
+    let ch = Chan::new(0)
+    let selesai = Chan::new(0)
+    spawn {
+        select { case ch <- 42: {} }
+        selesai <- "kirim lewat select"
+    }
+    select { case v := <-ch: { wok("terima", v) } }
+    wok(<-selesai)
+    let a = Chan::new(0)
+    let b = Chan::new(0)
+    spawn { b <- 7 }
+    for i in 0..1 {
+        select {
+            case v := <-a: { wok("a", v) }
+            case w := <-b: { wok("b", w) }
+        }
+    }
+}
+"#),
+    ("ptr::update ulang dari aktor yang sama ditolak, update serentak sah (AGI-20261120-17)", r#"
+fn coba(f) { match tangkap(f) { Result::Ok(v) => wok("ok", v), Result::Err(g) => wok("err", g.pesan) } }
+fn sibuk() {
+    let p = ptr::new(1)
+    coba(|| ptr::update(p, |x| ptr::get(p)))
+    coba(|| ptr::update(p, |x| ptr::update(p, |y| y + 1)))
+    coba(|| ptr::update(p, |x| x + 10))
+    wok(ptr::get(p))
+}
+
+fn main() {
+    sibuk()
+    let p = ptr::new(0)
+    let selesai = Chan::new(4)
+    for i in 0..4 { spawn { for j in 0..50 { ptr::update(p, |x| x + 1) }; selesai <- true } }
+    for i in 0..4 { <-selesai }
+    wok(ptr::get(p))
+}
+"#),
+    ("tangkap memegang kunci pemanggil (AGI-20261119-13)", r#"
+fn coba(f) { match tangkap(f) { Result::Ok(v) => wok("ok", v), Result::Err(g) => wok("err", g.pesan) } }
+fn main() {
+    let m = Mutex::new()
+    m.lock()
+    coba(|| m.lock())
+    m.unlock()
+    coba(|| { m.lock(); return 42 })
+    m.unlock()
+    wok("lepas di luar berhasil")
+    coba(|| m.unlock())
+}
+"#),
+    ("await/join/timeout serentak atas tugas yang sama: satu dapat, yang lain gagal sudah diambil (AGI-20261119-38)", r#"
+fn ganda() {
+    let f = Future::new(|| { time::sleep_ms(30); return 42 })
+    let done = Chan::new(2)
+    go { let r = tangkap(|| future::await(f)); done.send(r.is_ok()) }
+    go { let r = tangkap(|| future::await(f)); done.send(r.is_ok()) }
+    let a = done.recv()
+    let b = done.recv()
+    wok(a != b)
+    let t = Task::spawn(|| { time::sleep_ms(30); return 7 })
+    go { let r = tangkap(|| task::join(t)); done.send(r.is_ok()) }
+    go { let r = tangkap(|| task::join(t)); done.send(r.is_ok()) }
+    let c = done.recv()
+    let d = done.recv()
+    wok(c != d)
+}
+
+fn main() {
+    ganda()
+    let f = Future::new(|| { time::sleep_ms(30); return 42 })
+    let done = Chan::new(2)
+    go { let r = tangkap(|| future::await(f)); done.send("await " + str(r.is_ok())) }
+    go { let r = tangkap(|| future::timeout(f, 2000)); done.send("timeout " + str(r.is_ok())) }
+    let a = done.recv()
+    let b = done.recv()
+    wok(a != b)
+}
+"#),
+    ("future::race atas tugas yang sudah diambil dan array kosong, Chan::new negatif (AGI-20261119-12)", r#"
+fn coba(f) { match tangkap(f) { Result::Ok(v) => wok("ok", v), Result::Err(g) => wok("err", g.pesan) } }
+fn main() {
+    let f = Future::new(|| 1)
+    wok(future::await(f))
+    coba(|| future::race([f]))
+    coba(|| future::race([]))
+    coba(|| Chan::new(-5))
+}
+"#),
+    ("defer di let/penugasan/return/larik, defer atas closure var modul, salin nilai bertag bersarang dalam (AGI-20261119-15)", r#"
+package main
+var cb = || wok("awal")
+fn pakai() {
+    defer cb()
+    cb = || wok("akhir")
+    wok("badan")
+}
+fn nilai() -> int {
+    let x = { defer wok("tunda di let"); 42 }
+    var y = 0
+    y = { defer wok("tunda di penugasan"); 7 }
+    return x + y + { defer wok("tunda di return"); 1 }
+}
+fn dalam() {
+    var x = json::parse("[1]")
+    var i = 0
+    while i < 100000 { x = [x]; i = i + 1 }
+    var y = x
+    wok("salin dalam", len(y))
+}
+pub fn main() {
+    dalam()
+    pakai()
+    wok(nilai())
+    wok([1, { defer wok("tunda di larik"); 2 }])
+}
+"#),
+    ("kanvas: sudut raksasa, garis/segitiga/lingkaran/grid raksasa tidak panik atau macet, clip jenuh (AGI-20261119-09)", r#"
+fn coba(f) { match tangkap(f) { Result::Ok(v) => wok("ok"), Result::Err(g) => wok("err", g.pesan) } }
+fn main() {
+    let c = Canvas::new(4, 4, "uji")
+    coba(|| c.draw_arc(2.0, 2.0, 2.0, 0.0, 1e30, 0xFFFFFF))
+    coba(|| c.draw_arc(2.0, 2.0, 2.0, 0.0, 1e40, 0xFFFFFF))
+    coba(|| c.line_aa(16777216.0, 0.0, 16777220.0, 0.0, 0xFFFFFF))
+    coba(|| c.draw_line(0, 0, -2147483648, 1, 0xFFFFFF))
+    coba(|| c.clip(2, 2, 2147483647, 2147483647))
+    c.draw_pixel(3, 3, 0xFF0000)
+    wok(c.get_pixel(3, 3))
+    c.clip_reset()
+    coba(|| c.fill_triangle(0, -2147483648, 2, 0, 4, 2147483647, 0xFFFFFF))
+    coba(|| c.fill_circle(0, 0, 2000000000, 0x00FF00))
+    coba(|| c.draw_circle(0, 0, 2000000000, 0x00FF00))
+    coba(|| c.draw_grid(100000000, 1, 100, 1, 0xFFFFFF))
+    coba(|| c.draw_grid(-3, -3, 0, 0, 0xFFFFFF))
+    wok(c.get_pixel(1, 1))
+}
+"#),
+    ("kanvas native tanpa jembatan: ukuran, warna, MousePos, update, kalimat argumen, blit, ekspor, tampilan pegangan", r#"
+fn coba(f) { match tangkap(f) { Result::Ok(v) => wok("ok", v), Result::Err(g) => wok("err", g.pesan) } }
+fn main() {
+    let c = Canvas::new(8, 6, "Uji Kanvas")
+    wok(c.width(), c.height(), c.is_open(), c.frame())
+    wok(typeof(c))
+    wok(c)
+    c.clear(0x102030)
+    c.fill_rect(1, 1, 3, 2, Warna { r: 200, g: 10, b: 30 })
+    wok(c.get_pixel(2, 2))
+    wok(canvas::get_pixel(c, 0, 0))
+    c.draw_line(0, 5, 7, 0, 0xFFFFFF)
+    c.fill_poly([[0, 0], [4, 0], [2, 3]], 0x80FF00FF)
+    c.line_aa(0.5, 0.5, 7.5, 5.5, 0x40FFFF00)
+    wok(c.get_pixel(2, 1), c.get_pixel(5, 3))
+    wok(c.update(), c.frame())
+    wok(c.key_pressed("space"), c.key_held("Left"))
+    wok(c.get_mouse_pos())
+    wok(c.jumlah_sentuhan(), canvas::nama_tombol("esc"))
+    coba(|| c.key_pressed("Spase"))
+    coba(|| c.fill_rect(0, 0, 1, 1, "merah"))
+    coba(|| c.fill_rect(0, 0, 1, 1, Warna { r: 300, g: 0, b: 0 }))
+    coba(|| c.draw_rect(0, 0, 1, 1e40, 0xFFFFFF))
+    coba(|| c.pop())
+    coba(|| c.sentuhan(0))
+    coba(|| c.fill_poly([[0, 0], [1]], 0xFFFFFF))
+    coba(|| c.get_mouse_button(5))
+    coba(|| c.draw_text_scaled(0, 0, "a", 0, 0xFFFFFF))
+    coba(|| Canvas::new(0, 2))
+    coba(|| Canvas::new(2, 2, "x", "layar"))
+    coba(|| c.save_png("/tidak/ada/x.png"))
+    coba(|| c.save_png(""))
+    let d = Canvas::new(2, 2)
+    d.clear(0x00FF00)
+    c.blit(d, 5, 3)
+    wok(c.get_pixel(6, 4))
+    c.blit(c, 0, 0)
+    c.draw_text(0, 0, [1, 2], 0xFFFFFF)
+    wok(c.save_ppm("/dev/null"), c.save_bmp("/dev/null"))
+    let campur = [c, 5]
+    wok(typeof(campur[0]))
+    c.set_title(42)
+    wok(c)
+    c.close()
+    wok(c.is_open(), c.update())
+}
+"#),
+    ("fn bersarang terlihat dari closure dan go, indeks penugasan dihitung kiri ke kanan (AGI-20261120-03)", r#"
+package main
+fn coba(f) { match tangkap(f) { Result::Ok(v) => wok("ok", v), Result::Err(g) => wok("err", g.pesan) } }
+var hitung = 0
+fn berikut() -> int { hitung += 1; return hitung - 1 }
+fn bersarang() {
+    fn kali2(x) { return x * 2 }
+    coba(|| kali2(21))
+    wok(arr::map([1, 2, 3], |x| kali2(x)))
+    let ch = Chan::new(1)
+    go { ch <- kali2(7) }
+    wok(<-ch)
+}
+pub fn main() {
+    bersarang()
+    var grid = [[0, 0], [0, 0]]
+    grid[berikut()][berikut()] = 9
+    wok(grid)
+}
+"#),
+    ("dua select banyak case berhadapan di kanal tanpa penyangga bertemu lewat tawaran (AGI-20261119-52)", r#"
+fn main() {
+    let data = Chan::new(0)
+    let quit = Chan::new(0)
+    let selesai = Chan::new(0)
+    spawn {
+        var n = 0
+        var jalan = true
+        while jalan {
+            select {
+                case data <- n: { n += 1 }
+                case <-quit: { jalan = false }
+            }
+        }
+        selesai <- n
+    }
+    var jumlah = 0
+    for i in 0..50 {
+        select {
+            case v := <-data: { jumlah += v }
+            case <-selesai: { wok("tidak boleh") }
+        }
+    }
+    quit <- true
+    wok(jumlah, <-selesai)
+}
+"#),
+    ("urutan atas tipe tanpa urutan gagal saat jalan dengan kalimat acuan; tuple yang putus sebelumnya menjawab", r#"
+struct P { x: int }
+enum E { A, B }
+fn pesan(r: Result<bool, Galat>) -> string {
+    match r { Ok(v) => str(v), Err(g) => g.pesan }
+}
+fn main() {
+    wok("awal")
+    let e: []Option<int> = []
+    wok(e < e)
+    wok(pesan(tangkap(|| Some(1) < Some(2))))
+    wok(pesan(tangkap(|| [E::A] < [E::B])))
+    wok(pesan(tangkap(|| P { x: 1 } < P { x: 2 })))
+    wok(pesan(tangkap(|| (0, Some(2)) < (1, Some(3)))))
+    wok(pesan(tangkap(|| (1, Some(2)) >= (1, Some(3)))))
+}
+"#),
+    ("method Option atas None telanjang dengan closure berisi Option<int> (adaptor fungsi mengotakkan isinya)", r#"
+fn main() {
+  wok(None.or_else(|| Some(9)))
+  wok(Some(2).or_else(|| Some(9)))
+  let o = None
+  wok(o.or_else(|| Some("x")))
+  wok(None.map(|x| x + 1))
+  wok(None.and_then(|x| Some(x * 2)))
+  wok(Some(4).and_then(|x| Some(x * 2)))
+  wok(None.unwrap_or_else(|| 7))
+}
+"#),
+    ("var struct/enum/Option tanpa nilai awal yang terbukti diisi sebelum disebut (semua cabang if/else, lalu closure)", r#"
+struct D { pub x: int }
+enum Warna { Merah, Hijau }
+fn main() {
+  var d: D
+  var w: Warna
+  var o: Option<string>
+  let n = len("abc")
+  if n > 5 {
+    d = D { x: 1 }
+    w = Warna::Merah
+  } else if n > 2 {
+    d = D { x: 2 }
+    w = Warna::Hijau
+  } else {
+    d = D { x: 3 }
+    w = Warna::Merah
+  }
+  o = Some("z")
+  let f = || d.x * 10
+  wok(f(), w, o)
+  d = D { x: 7 }
+  wok(d.x)
+}
+"#),
+    ("crypto:: sidik dan pengodean di lapis (tanpa jembatan): sha256/sha1/md5/crc32/hex/base64 atas teks dan array byte", r#"
+fn main() {
+  var s = ""
+  for n in 0..200 {
+    if n < 5 || (n > 50 && n < 70) || (n > 110 && n < 130) || n % 37 == 0 {
+      wok(n, crypto::sha256(s), crypto::sha1(s), crypto::md5(s), crypto::crc32(s), crypto::hex_encode(s), crypto::base64_encode(s))
+    }
+    s = s + str(rune(97 + n % 26))
+    if n % 9 == 0 { s = s + "é" }
+  }
+  var b: []int = []
+  for n in 0..130 {
+    b = arr::push(b, (n * 37) % 256)
+    if n % 13 == 0 { wok(crypto::sha256(b), crypto::sha1(b), crypto::md5(b), crypto::crc32(b), crypto::base64_encode(b)) }
+  }
+  wok(crypto::md5(""), crypto::sha1("abc"), crypto::sha256([]))
+}
+"#),
+    ("range_inclusive di ujung 64 bit, len dict campur, list dan literal array atas tuple campur (AGI-20261120-05)", r#"
+fn main() {
+  wok(range_inclusive(9223372036854775807, 9223372036854775807))
+  wok(range_inclusive(-9223372036854775807 - 1, -9223372036854775807 - 1))
+  wok(range_inclusive(9223372036854775805, 9223372036854775807), range_inclusive(3, 1))
+  let t = (1, "a", 2.5)
+  let l = list(t)
+  wok(l, typeof(l), len(l), l[1])
+  wok(list((3, 4)), [t[0], t[1], t[2]], [t[2], t[0]])
+  var d = {"a": 1}
+  d["b"] = "x"
+  wok(len(d))
+}
+"#),
+    ("re:: di lapis (mesin Pike yang sama di runtime, tanpa jembatan): hasil, offset byte, kalimat gagal", r#"
+fn kedua() {
+    let r = re::compile("[0-9]+")
+    wok(re::find_all(r, "a1 b22 漢333 é4"))
+    wok(re::split(r, "x1y22z"), re::split("", "ab"), re::split(",", ""))
+    wok(re::replace_all(r, "a1b22", "<$0>"), re::replace_all("", "漢é", "-"))
+    var t = ""
+    for i in 0..2000 { t = t + "é1" }
+    wok(len(re::find_all(r, t)), len(re::replace_all(r, t, "")))
+    let g = tangkap(|| re::replace_all("", str::repeat("a", 1000), str::repeat("x", 300000))).map_err(|e| e.pesan)
+    wok(g)
+    wok(tangkap(|| re::test(r, 5)).map_err(|e| e.pesan))
+    wok(tangkap(|| re::compile(5)).map_err(|e| e.pesan))
+    wok(tangkap(|| re::replace(r, "a", 5)).map_err(|e| e.pesan))
+    wok(tangkap(|| re::match_str(r, "a")).map_err(|e| e.pesan))
+    let d = {"pattern": "b"}
+    wok(tangkap(|| re::test(d, "abc")).map_err(|e| e.pesan))
+}
+
+fn main() {
+    kedua()
+    let r = re::compile("a(b+)")
+    wok(r, typeof(r))
+    wok(re::test(r, "xabbb"), re::test("^é+$", "éé"))
+    wok(re::find(r, "zzabbc"), re::find("q", "abc"))
+    wok(re::find_all("a*", "baaac"))
+    wok(re::find_all("é", "aéé"))
+    wok(re::replace("a", "banana", "o"), re::replace_all("a", "banana", "o"), re::replace_all("x*", "ab", "-"))
+    wok(re::split(",\\s*", "a, b,c"), re::split("z", "abc"))
+    wok(re::match_str("^[0-9]+$", "123"))
+    let g = tangkap(|| re::test("(", "x")).map_err(|e| e.pesan)
+    wok(g)
+    let h = tangkap(|| re::compile("a{2,1}")).map_err(|e| e.pesan)
+    wok(h)
+    let k = tangkap(|| re::find(5, "x")).map_err(|e| e.pesan)
+    wok(k)
+}
+"#),
+    ("crypto:: sisanya di lapis (inti Rust yang sama di runtime, tanpa jembatan): sha512, hmac, base64/hex, aes, seal", r#"
+fn p<T>(r: Result<T, Galat>) { match r { Ok(v) => wok("ok", v), Err(e) => wok("galat", e.pesan) } }
+fn main() {
+    wok(crypto::sha512("abc"))
+    wok(crypto::sha512([1, 2, 255]), crypto::hash("x"))
+    wok(crypto::hmac_sha256("kunci", "pesan"), crypto::hmac_sha256(str::repeat("k", 100), [0, 1]))
+    wok(crypto::compare_digest("abc", "abc"), crypto::compare_digest("abc", "abd"), crypto::compare_digest([1], "ab"))
+    wok(crypto::base64url_encode([251, 255]), crypto::base64url_encode("hi"), crypto::base64url_encode(""))
+    wok(crypto::base64_decode("aGk="), crypto::base64_decode("aGk=aGk="), crypto::base64_decode("/w=="))
+    wok(crypto::base64_decode_bytes("/w=="), crypto::base64url_decode("aGk"), crypto::base64url_decode("aGk="))
+    wok(crypto::base64url_decode_bytes("-_8"), crypto::hex_decode("6869"), crypto::hex_decode("6g"), crypto::hex_decode("ff"))
+    wok(crypto::hex_decode_bytes("00ff10"), crypto::hex_decode_bytes("abc"))
+    let k = str::repeat("0f", 32)
+    let iv = str::repeat("a1", 16)
+    let c = crypto::aes_encrypt("rahasia", k, iv).unwrap()
+    wok(c, crypto::aes_decrypt(c, k, iv), crypto::aes_decrypt_bytes(c, k, iv))
+    wok(crypto::aes_decrypt(c, str::repeat("1f", 32), iv), crypto::aes_encrypt("x", "zz", iv), crypto::aes_encrypt("x", k, "00"))
+    let s = crypto::seal("isi kotak", k).unwrap()
+    wok(len(s), crypto::unseal(s, k), crypto::unseal_bytes(s, k), crypto::unseal(s, str::repeat("1f", 32)))
+    wok(crypto::unseal("aGk=", k), crypto::seal("x", "pendek"))
+    wok(len(crypto::aes_gen_key()), len(crypto::aes_gen_iv()))
+    var ok = true
+    for i in 0..200 { let r = crypto::random_int(-3, 4); if r < -3 || r > 4 { ok = false } }
+    wok(ok, crypto::random_int(7, 7))
+    p(tangkap(|| crypto::random_int(5, 1)))
+    p(tangkap(|| crypto::random_int(1.5, 2)))
+    p(tangkap(|| crypto::sha512(5)))
+    p(tangkap(|| crypto::hmac_sha256("k", [300])))
+    p(tangkap(|| crypto::base64_decode(5)))
+    p(tangkap(|| crypto::aes_encrypt("x", 5, iv)))
+}
+"#),
+    ("json:: atas struct/enum/tuple native (kait @jrg_buram_ke_json, tanpa jembatan), field privat ikut", r#"
+struct Kosong {}
+struct FF { f: fn(int) -> int }
+enum E { Dua(int, string), Rek { a: int, b: Option<int> }, U }
+fn kedua() {
+    wok(json::stringify(E::Dua(1, "x")), json::stringify(E::Rek { a: 1, b: None }), json::stringify(E::U))
+    wok(json::stringify(Kosong {}), json::stringify([(1, 2.5), (3, 4.0)]), json::stringify(((1, 2), "a")))
+    wok(json::stringify({"k": [Some(1), None]}))
+    let g = tangkap(|| json::stringify(FF { f: |x| x }))
+    match g { Ok(v) => wok(v), Err(e) => wok(e.pesan) }
+    let h = tangkap(|| json::stringify([Future::new(|| 1)]))
+    match h { Ok(v) => wok(v), Err(e) => wok(e.pesan) }
+}
+
+struct Titik { pub x: int, pub y: float, pub nama: string }
+struct Kotak { pub a: Titik, pub isi: []Titik, pub tanda: Option<int> }
+enum Bentuk { Bulat(float), Persegi { s: int }, Kosong }
+fn main() {
+    kedua()
+    let t = Titik { x: 1, y: 2.5, nama: "a\"b" }
+    wok(json::stringify(t))
+    wok(json::stringify(Kotak { a: t, isi: [t, t], tanda: Some(3) }))
+    wok(json::stringify(Kotak { a: t, isi: [], tanda: None }))
+    wok(json::stringify((1, "x", true)))
+    wok(json::stringify([Bentuk::Bulat(1.5), Bentuk::Persegi { s: 2 }, Bentuk::Kosong]))
+    wok(json::pretty(t, 2))
+    wok(json::stringify(Ok(5)), json::stringify(Err("e")))
+    let d = {"p": t}
+    wok(json::stringify(d))
+}
+"#),
+    ("ptr:: native tanpa jembatan: salinan masuk dan keluar, update menahan pembaca lain, handle jawa:: ditolak", r#"
+struct Wadah { pub p: Ptr, pub n: int }
+fn coba(f) { match tangkap(f) { Result::Ok(v) => wok("ok", v), Result::Err(g) => wok("err", g.pesan) } }
+fn buat(v) { ptr::new(v) }
+fn main() {
+    let p = ptr::new([1, 2])
+    wok(p, typeof(p), ptr::addr(p) > 0, ptr::is_null(p), ptr::is_null(ptr::null()), p == p, p == ptr::new([1, 2]))
+    let a = arr::push(ptr::get(p), 3)
+    wok(a, ptr::get(p), ptr::deref(p))
+    var v = [7]
+    ptr::set(p, v)
+    v = arr::push(v, 8)
+    wok(v, ptr::get(p))
+    let q = buat(5)
+    wok(ptr::inc(q), ptr::dec(q), ptr::update(q, |x| x * 10), ptr::update(q, |n: int| n + 1), ptr::get(q))
+    let r = ptr::new(1.5)
+    wok(ptr::inc(r), ptr::get(r))
+    coba(|| ptr::inc(ptr::new("a")))
+    let w = Wadah { p: q, n: 1 }
+    ptr::set(w.p, "lewat field")
+    let xs: []Ptr = [q, ptr::new(4)]
+    wok(ptr::get(q), ptr::get(xs[1]), typeof(xs[0]))
+    ptr::free(q)
+    coba(|| ptr::get(q))
+    coba(|| ptr::set(ptr::null(), 1))
+    coba(|| ptr::get(5))
+    coba(|| ptr::get(jawa::alloc(3)))
+    coba(|| jawa::get(p))
+    coba(|| json::stringify(p))
+    coba(|| ptr::update(p, |x| panik("di dalam")))
+    coba(|| ptr::update(p, |x| ptr::get(p)))
+    wok(ptr::update(p, |x| "lepas lagi"))
+    let m = Mutex::new()
+    coba(|| mutex::with_lock(m, || panik("kunci")))
+    coba(|| mutex::with_lock(m, || 5))
+    let s = ptr::new(1)
+    let mulai = Chan::new(1)
+    let selesai = Chan::new(1)
+    spawn { <-mulai; selesai <- ptr::get(s) }
+    ptr::update(s, |x| { mulai <- true; time::sleep(0.05); x + 1 })
+    wok("pembaca menunggu update:", <-selesai)
+}
+"#),
+    ("json:: atas wadah campur berisi larik buram bersarang tanpa jembatan, dibuka kembali; pretty atas tuple berindentasi", r#"
+struct T { pub x: int }
+fn main() {
+    let d = {"a": 1, "k": [[Some(1)], [None]]}
+    wok(json::stringify(d))
+    var e = dict::new()
+    e["t"] = {"u": [T { x: 1 }]}
+    e["n"] = 3
+    wok(json::stringify(e), e)
+    let xs = [1, "a"]
+    wok(json::stringify([xs, [[T { x: 2 }]]]))
+    bolak()
+    tuple_rapi()
+}
+fn bolak() {
+    var d = dict::new()
+    d["k"] = [[Some(1)], [None]]
+    d["m"] = {"p": [T { x: 9 }]}
+    d["n"] = 2
+    wok(d)
+    let k: [][]Option<int> = d["k"]
+    wok(k, k[0][0])
+    let m: dict<[]T> = d["m"]
+    wok(m["p"][0].x)
+    wok(d == d, json::pretty(d))
+    let xs: [][]Option<int> = [[Some(3)]]
+    var e = dict::new()
+    e["a"] = xs
+    e["b"] = "z"
+    wok(e)
+}
+fn tuple_rapi() {
+    wok(json::pretty([(1, [3]), (2, [4])]))
+    wok(json::pretty({"a": (1, 2)}))
+}
+"#),
+    ("larik campur di arr::sum/product, larik dict beda isi, <-ch atas channel tanpa kiriman, == tuple bertag beda tipe (AGI-20261120-23/24)", r#"
+fn main() {
+    let a = [1, 2.5, 3]
+    wok(arr::sum(a), arr::product(a), a.sum(), arr::sum([1, 2.0]), typeof(arr::sum([1, 2.0])))
+    match tangkap(|| arr::sum([1, "a"])) { Result::Ok(v) => wok(v), Result::Err(g) => wok(g.pesan) }
+    match tangkap(|| arr::product([2, true])) { Result::Ok(v) => wok(v), Result::Err(g) => wok(g.pesan) }
+    let d = [{"x": 1}, {"y": {"z": 2}}]
+    let c = [{"a": 1}, {"a": "halo"}]
+    wok(d, c, c[1]["a"], d[1]["y"], [["a", "b"], [1, 2]])
+    let ch = Chan::new(1)
+    let g = || { return <-ch }
+    wok(typeof(g))
+    let t = [1, (10, 20), (10.0, 20.0), (10, "a"), (1, 2, 3)]
+    wok(t[1] == t[2], t[1] != t[2], t[1] == t[3], t[3] == t[1], t[1] == t[4], t[2] == t[2])
+    let b = [1, (1, [2]), (1, [2.0]), (1, (2, 3)), (1, (2.0, 3))]
+    wok(b[1] == b[2], b[3] == b[4])
+    var u = nil
+    var v = nil
+    u = (1, 2)
+    v = (1.0, 2.0)
+    wok(u == v)
+}
+"#),
+    ("tulis indeks majemuk atas lokal dan tangkapan bertag; method berparameter default/pengumpul langsung, statis dan lewat nilai bertag (AGI-20261120-07/15/22)", r#"
+struct M { pub a: int }
+impl M {
+    pub fn with_def(x: int = 42) -> int { x + 1 }
+    pub fn add_def(self, b: int = 10) -> int { self.a + b }
+    pub fn jumlah(self, xs...) -> int { self.a + len(xs) }
+    pub fn campur(self, b: int, c: int = 3, sisa...) -> int { self.a + b + c + len(sisa) }
+}
+fn metode() {
+    let s = M { a: 1 }
+    wok(M::with_def(), M::with_def(5))
+    wok(s.add_def(), s.add_def(2))
+    wok(s.jumlah(), s.jumlah(10, 20, 30), s.jumlah([10, 20, 30]))
+    wok(s.campur(1), s.campur(1, 2), s.campur(1, 2, 7, 8))
+    let xs = [1, s]
+    wok(xs[1].add_def(), xs[1].jumlah(1, 2), xs[1].jumlah())
+}
+struct S { pub a: int }
+impl S {
+    pub fn add_def(self, b: int = 10) -> int { self.a + b }
+    pub fn wajib(self, b: int, c: int = 1) -> int { self.a + b + c }
+}
+fn coba2(f) { match tangkap(f) { Result::Ok(v) => wok("ok", v), Result::Err(g) => wok("err", g.pesan) } }
+fn aritas() {
+    let s = S { a: 1 }
+    let xs = [1, s]
+    coba2(|| xs[1].add_def(1, 2))
+    coba2(|| xs[1].wajib())
+    coba2(|| xs[1].wajib(5))
+}
+fn main() {
+    metode()
+    aritas()
+    var a = 0
+    a = [10, 20]
+    a[0] += 5
+    a[1] *= 2
+    let i = 1
+    a[i] -= 1
+    wok(a)
+    var c = 0
+    let f = || c
+    c = [10, 20]
+    c[0] = 99
+    wok(c[0], c, f())
+    var d = nil
+    d = {"k": 1}
+    d["k"] += 41
+    wok(d)
+    var s = nil
+    s = ["a"]
+    s[0] += "b"
+    wok(s)
+}
+"#),
+    ("struct turunan ke anotasi/parameter induk tetap tipe aslinya; UFCS atas turunan dan instans generik (AGI-20261120-22)", r#"
+struct Induk { pub x: int }
+struct Anak: Induk { pub y: int }
+impl Induk {
+    pub fn sapa(self) -> string { "induk " + str(self.x) }
+    pub fn nilai(self) -> int { self.x }
+}
+impl Anak {
+    pub fn sapa(self) -> string { "anak " + str(self.y) }
+}
+fn proses(p: Induk) -> string { p.sapa() + " " + str(p.x) }
+struct Kotak<T> { pub isi: T }
+impl<T> Kotak<T> {
+    pub fn ambil(self) -> T { self.isi }
+}
+fn main() {
+    let a = Anak { x: 5, y: 7 }
+    let p: Induk = a
+    wok(p.sapa(), proses(a), proses(Induk { x: 1 }))
+    wok(Induk::nilai(a), Anak::sapa(a))
+    let k = Kotak { isi: 3 }
+    wok(Kotak::ambil(k), k.ambil())
+}
+"#),
+    ("make_chan dan Chan::new berkapasitas negatif atau pecahan: kalimat kapasitas_chan saat jalan", r#"
+fn coba(f) { match tangkap(f) { Result::Ok(v) => wok("ok", typeof(v)), Result::Err(g) => wok("err", g.pesan) } }
+fn main() {
+    let n = -3
+    coba(|| make_chan(int, n))
+    let x = 2.5
+    coba(|| make_chan(int, x))
+    coba(|| Chan::new(n))
+    coba(|| make_chan(int, 2))
+}
+"#),
+    ("nilai bertag bersarang lebih dari 6 lapis: tampil, ==, dibuka kembali, json (AGI-20261120-20)", r#"
+fn main() {
+    var x = nil
+    x = [[[[[[[1]]]]]]]
+    wok(x, str(x), x == x, x == [[[[[[[2]]]]]]])
+    var y = nil
+    y = [[[[[[[[["a", "b"]]]]]]]]]
+    wok(y, len(y))
+    let z: [][][][][][][]int = x
+    wok(z[0][0][0][0][0][0][0])
+    var d = nil
+    d = {"a": [[[[[[{"k": 1}]]]]]]}
+    wok(d, json::stringify(d))
+}
+"#),
+    ("dict pemakai berpenanda struct tetap dict lewat jembatan; struct/enum/tuple tetap menyeberang (AGI-20261120-10)", r#"
+struct Titik { pub x: int, pub y: int }
+struct Garis { pub a: Titik, pub b: Titik }
+enum Bentuk { Kosong, Dua(int, string), Rek { s: int } }
+fn main() {
+    let palsu = json::parse("{\"\\u0001struct\": \"Titik\", \"x\": 1, \"y\": 2}")
+    let d = dok::json_encode(palsu)
+    wok(d)
+    let k = dok::json_decode(dok::json_encode(Titik { x: 3, y: 4 }))
+    wok(k)
+    wok(dok::json_encode(Garis { a: Titik { x: 1, y: 2 }, b: Titik { x: 5, y: 6 } }))
+    wok(dok::json_encode([Bentuk::Kosong, Bentuk::Dua(1, "a"), Bentuk::Rek { s: 3 }]))
+    wok(dok::json_encode((1, "t")))
+}
+"#),
+    ("UFCS versi induk atas turunan yang menimpa method itu: salinan per tipe penerima, self tetap turunannya (AGI-20261120-22)", r#"
+struct Induk { pub x: int }
+struct Anak: Induk { pub y: int }
+impl Induk {
+    pub fn sapa(self) -> string { "induk " + str(self.x) + " " + self.nama() }
+    pub fn nama(self) -> string { "I" }
+}
+impl Anak {
+    pub fn sapa(self) -> string { "anak " + str(self.y) }
+    pub fn nama(self) -> string { "A" }
+}
+fn main() {
+    let a = Anak { x: 1, y: 2 }
+    let i = Induk { x: 9 }
+    wok(Induk::sapa(a), Anak::sapa(a), a.sapa(), Induk::sapa(i), i.sapa())
+}
+"#),
+    // #1300: spread ke fungsi bernama berparameter pengumpul, panjang dari variabel; `terap` atas bawaan bernamespace.
+    ("spread ke fungsi berparameter pengumpul", r#"package main
+fn banyak(a, sisa...) { return a + arr::sum(sisa) }
+fn g(a, b = 2, sisa...) { return [a, b, len(sisa)] }
+fn bacaan() { return [7, 8, 9] }
+pub fn main() {
+    var w = [5]
+    let v = [2, 3]
+    wok(banyak(1, ...v), banyak(...v), banyak(...[1, 2, 3, 4]), banyak(...[], 5))
+    let d = bacaan()
+    wok(banyak(...d), g(...d), g(...w), g(...[1]))
+    w = arr::push(w, 6)
+    wok(g(...w))
+    wok(terap(arr::fold, [[1, 2, 3], 0, |a, b| a + b]))
+    let m = Mutex::new()
+    wok(terap(mutex::with_lock, [m, || 4]))
+}
+"#),
+    // #1301: `or`/`and`/`xor` Option/Result atas bukan keluarganya gagal SAAT JALAN dengan kalimat prelude;
+    // `None.m(..)` di closure tak beranotasi tersimpulkan.
+    ("or/and/xor atas bukan keluarganya lewat tangkap", r#"package main
+fn coba(f) { match tangkap(f) { Result::Ok(v) => wok("ok", v), Result::Err(g) => wok("err", g.pesan) } }
+pub fn main() {
+    coba(|| Some(1).xor(42))
+    coba(|| None.xor(42))
+    coba(|| None.or(42))
+    coba(|| Some(1).and(42))
+    coba(|| Err(1).or(42))
+    coba(|| Ok(1).and(42))
+    coba(|| Some(1).or(None))
+    coba(|| Ok(1).and(Ok(2)))
+    let f = || None.or(Some(3))
+    wok(f())
+}
+"#),
+    // #1302: anotasi `map[K]V` gaya Go dan pasangan tuple di `dict::from_pairs`.
+    ("anotasi map dan pasangan tuple", r#"package main
+fn f(m: map[string]float) -> float { return m["p"] }
+pub fn main() {
+    let d: map[string]int = {"a": 1}
+    var e: map[string][]int = dict::new()
+    e["x"] = [1]
+    wok(d, e, f(dict::from_pairs([("p", 2.5)])))
+    wok(dict::from_pairs([("x", 1), ["y", 2]]))
+}
+"#),
+    // #1303: payload `nil` di JSON (`{"Some":null}`).
+    ("JSON enum berpayload nil", r#"package main
+enum B { Kotak { p: int, l: int } }
+pub fn main() {
+    wok(json::stringify(Option::Some(nil)))
+    wok(json::stringify([Option::Some(nil), Option::None]))
+    wok(json::stringify(Result::Ok(nil)))
+    wok(json::pretty({"b": B::Kotak { p: 1, l: 2 }}))
+}
+"#),
+    // #1304: sebar dict ke literal struct (field yang tidak ditulis dari dict, sisanya default).
+    ("sebar dict ke literal struct", r#"package main
+struct P { pub a: int, pub b: int = 2 }
+struct A { pub x: int = 7 }
+struct B: A { pub y: int = 8 }
+struct S { pub a: int, rahasia: int = 3 }
+impl S { fn r(self) { return self.rahasia } }
+pub fn main() {
+    wok(P { a: 1, ...{"a": 9} }, P { ...{"a": 4, "b": 9} })
+    let d = {"a": 4, "b": 5}
+    wok(P { b: 1, ...d }, B { y: 1, ...{"y": 0} }, B { ...{"x": 3} })
+    wok(S { a: 1, ...{"a": 2} }.r(), S { a: 1, ...{"rahasia": 2} }.r())
+}
+"#),
+    // #1305: tipe kembalian disimpulkan dari badan ekspresi (`fn f() = e`, juga method dan default trait) dan
+    // dari `var x = None` yang diisi `Some(..)` belakangan.
+    ("tipe kembalian dari badan ekspresi dan var None", r#"package main
+struct A { pub a: int }
+impl A { fn dua(self) = self.a * 2 }
+trait H { fn f(self) = self.a + 1
+          fn g(self) = 42 }
+impl H for A { }
+fn g() = 42
+fn h(x) = x + 1
+fn s(x: string) = x + "!"
+fn akhir(xs) {
+    var hasil = Option::None
+    for _, x in xs { if x > 1 { hasil = Option::Some(x) } }
+    return hasil
+}
+fn teks(xs: []string) {
+    var hasil = None
+    for _, x in xs { hasil = Some(x) }
+    return hasil
+}
+pub fn main() {
+    let a = A { a: 4 }
+    wok(a.dua(), a.f(), a.g(), g(), h(2), s("a"), typeof(g()))
+    wok(akhir([1, 2, 3]), akhir([0]), teks(["a", "b"]).unwrap() + "!", teks([]))
+}
+"#),
+    // #1307: larik berelemen jenis lain dibandingkan per elemen (`[2] > [1.5]`), juga bersarang dan lewat variabel.
+    ("banding larik berelemen jenis lain", r#"package main
+pub fn main() {
+    let a = [2, 3]
+    let b = [1.5]
+    let c: []int = []
+    wok(a > b, b < a, a == b, c == [], [] == c, a != [], [[1]] < [[1.5]], ["a"] == [1])
+    wok([true] < [false], [1, 2] > [1], [] >= [], [1] > [1, 0], [2] > [1.5], ["a"] < ["b"], [1] == [1.0])
+}
+"#),
+    // #1308: closure `var` yang saling memanggil, dan lengan divergen tidak menggugurkan tipe hasil.
+    ("closure var saling memanggil", r#"package main
+fn pilih(n) {
+    if n > 0 { return "positif" } else if n == 0 { return "nol" } else { panik("negatif") }
+}
+pub fn main() {
+    var genap = nil
+    var ganjil = nil
+    genap = |n| if n == 0 { true } else { ganjil(n - 1) }
+    ganjil = |n| if n == 0 { false } else { genap(n - 1) }
+    var g2 = nil
+    var j2 = nil
+    g2 = |n| n == 0 $ true : j2(n - 1)
+    j2 = |n| n == 0 $ false : g2(n - 1)
+    var f = nil
+    f = |n| if n == 0 { 1 } else { n * f(n - 1) }
+    wok(genap(10), genap(7), g2(4), f(5), pilih(3), pilih(0))
+}
+"#),
+    // #1309: `var x: T` tanpa nilai nol yang diisi di satu cabang saja (dulu ditolak LLVM saat kompilasi).
+    ("var tanpa nilai awal diisi di cabang", r#"package main
+struct D { pub x: int }
+pub fn main() {
+    var a: D
+    if len("ab") < 5 { a = D { x: 1 } }
+    wok(a.x, a)
+    a = D { x: a.x + 1 }
+    a.x = a.x * 10
+    var o: Option<int>
+    for i in 0..3 { if i == 2 { o = Some(i) } }
+    var d: dict
+    if true { d = dict::new() }
+    d["k"] = 2
+    wok(a, o, d)
+}
+"#),
+    // AGI-20261201-01 (#1310): field privat lewat wadah campur — sah dari method tipenya sendiri dan turunannya.
+    ("field privat lewat wadah campur dari method sendiri", r#"package main
+struct S { pub n: int, x: int = 7 }
+impl S { fn f(self) { let w = [self, 1]
+    return w[0].x } }
+struct T: S { pub m: int }
+impl T { fn g(self) { let w = [self, "a"]
+    return w[0].x + w[0].m } }
+pub fn main() { wok(S { n: 1 }.f(), T { n: 1, m: 2 }.g(), [S { n: 3 }, 1][0].n) }
+"#),
+    // AGI-20261201-08 (#1315): kebuntuan menunggu sel `ptr::` di dalam `tangkap` jadi `Err`-nya, bukan mematikan proses.
+    ("kebuntuan atas sel ptr di dalam tangkap", r#"package main
+pub fn main() {
+    let p = ptr::new(1)
+    let ch = make_chan(int)
+    spawn {
+        ptr::update(p, fn(v: int) -> int {
+            let _ = <-ch
+            return v
+        })
+    }
+    time::sleep_ms(50)
+    match tangkap(|| ptr::get(p)) {
+        Result::Ok(v) => wok("ok", v),
+        Result::Err(g) => wok("tertangkap", g.baris, g.pesan),
+    }
+    ch <- 1
+    wok("selesai", ptr::get(p))
+}
+"#),
+    // #1331: bentuk method `a.fill(v)`/`starts_with`/`ends_with` atas larik — dulu LLVM menurunkan `fill` ke `arr::fill(a, v)`.
+    ("method fill starts_with ends_with atas larik", r#"package main
+pub fn main() {
+    let a = [4, 5]
+    wok(a.fill(0), a.fill("x"), [1, 2, 3].fill(9), len([1, 2, 3].fill(|x| x)), arr::fill(1, 2))
+    wok([1, 2, 3].starts_with([1, 2]), [1, 2, 3].ends_with([3]), [1].ends_with([1, 1]), [1.5, 2.0].ends_with([2]))
+    wok("12".parse_int(), "1.5".parse_float())
+}
+"#),
+    // #1332: sebar varian enum ber-field ke literal struct, variannya dipilih saat jalan.
+    ("sebar varian enum ke literal struct", r#"package main
+enum E { V { a: int, b: int }, W { z: int }, U, X { c: int } }
+struct P { pub a: int, pub b: int = 2, pub c: int = 3 }
+fn lapor(r) { match r { Ok(p) => wok(p), Err(g) => wok(g.baris, g.pesan) } }
+fn coba(e: E) { lapor(tangkap(|| P { a: 5, ...e })) }
+pub fn main() {
+    coba(E::V { a: 1, b: 20 })
+    coba(E::W { z: 1 })
+    coba(E::U)
+    coba(E::X { c: 7 })
+    lapor(tangkap(|| P { ...E::X { c: 7 } }))
+    wok(P { ...E::V { a: 1, b: 2 } })
+}
+"#),
+    // AGI-20261201-24: `|>` diturunkan parser jadi `{ let $pipa = a; f($pipa, ..) }` — kiri dulu, bernama/sebar ikut.
+    ("pipa: argumen, urutan, bernama, sebar", r#"package main
+fn tambah(a: int, b: int) -> int { return a + b }
+fn jumlah(a: int, b: int, c: int) -> int { return a + b + c }
+var log = ""
+fn kiri() -> int {
+    log += "L"
+    return 10
+}
+pub fn main() {
+    let fs = [|x: int| x + 1]
+    let res = kiri() |> fs[{ log += "R"; 0 }]
+    wok(res, log, 10 |> tambah(5), 10 |> tambah(b: 5), 10 |> jumlah(...[2, 3]), 3 |> str)
+    let r = tangkap(|| { return 10 |> tambah(b: 5) })
+    wok(r)
+}
+"#),
+    // AGI-20261201-22/25: `:=` ganda membaca nilai lama; pola sisa menyalin elemen berpenyangga.
+    ("deklarasi ganda dan pola sisa tidak beralias", r#"package main
+pub fn main() {
+    x := 1
+    x, y := 10, x
+    wok(x, y)
+    let a = [dict { k: 1 }, dict { k: 2 }]
+    match a {
+        [_, ...sisa] => { sisa[0]["k"] = 99 }
+        _ => {}
+    }
+    var r = [1, 2]
+    r = r + [3]
+    let m = [r, [4, 5]]
+    match m {
+        [_, ...sisa] => { sisa[0][0] = 99 }
+        _ => {}
+    }
+    wok(a, m)
+}
+"#),
+    // #1333/#1341: builtin jembatan sebagai nilai, closure-nya lewat nilai bertag ke jembatan sebagai kotak fungsi.
+    ("builtin jembatan sebagai nilai dengan callback", r#"package main
+pub fn main() {
+    let h = dok::num_is_prime
+    wok(h(7))
+    let g = dok::num_solve
+    wok(g(|x| x - 3.0, 1.0, 5.0))
+}
+"#),
+    // AGI-20261202-02: `defer` dengan argumen bernama/sebar dan atas `fn` bersarang.
+    ("defer bernama, sebar, fn bersarang", r#"package main
+fn cetak(a: int, b: int) { wok("cetak:", a, b) }
+var log = ""
+fn uji() {
+    fn inc() { log += "inc;" }
+    inc()
+    defer inc()
+    log += "body;"
+}
+pub fn main() {
+    var x = 5
+    defer cetak(b: x, a: 1)
+    defer cetak(...[3, x])
+    let xs = [7, 8]
+    defer cetak(...xs)
+    x = 99
+    uji()
+    wok("log:", log)
+}
+"#),
+    // AGI-20261202-04: `for` atas `var` modul yang ditulis fungsi lain membaca salinan awal.
+    ("for atas var modul yang ditulis tidak langsung", r#"package main
+var g = [10, 20, 30]
+fn ubah() { g[1] = 999 }
+pub fn main() {
+    var seen = []
+    for _, v in g {
+        seen += [v]
+        ubah()
+    }
+    wok(seen, g)
+}
+"#),
+    // AGI-20261202-05: `fn` bersarang yang membayangi bawaan murni membuat loop tidak lagi memulihkan arena.
+    ("fn bersarang membayangi bawaan di loop", r#"package main
+var simpan = ""
+pub fn main() {
+    fn len(s: string) -> int {
+        simpan = s
+        return 1
+    }
+    var total = 0
+    for i in 0..5 {
+        let t = "rahasia-" + str(i) + "-ABCDEFGHIJKLMN"
+        total += len(t)
+    }
+    let timpa = "CORRUPT-" + "XXXXXXXXXXXX-YYYYYYYYYYYY"
+    wok(simpan, timpa, total)
+}
+"#),
+    // AGI-20261202-14: pengikat pola alternasi yang ditangkap closure yang lolos tinggal di heap.
+    ("pola alternasi ditangkap closure yang lolos", r#"package main
+fn buat(p: (int, int)) -> fn() -> int {
+    match p {
+        (1, a) | (a, 5) => { return || a }
+        _ => return || 0
+    }
+}
+fn timpa(n: int) -> int {
+    let x1 = n + 111111
+    let x2 = n + 222222
+    if n > 0 { return timpa(n - 1) + x1 + x2 }
+    return x1 + x2
+}
+pub fn main() {
+    let f = buat((1, 42))
+    let g = buat((7, 5))
+    let _ = timpa(10)
+    wok(f(), g())
+}
+"#),
+    ("cow var membayangi (AGI-20261202-06)", r#"package main
+pub fn main() {
+    var a = [1, 2, 3]
+    a = a + [4]
+    var simpan = [0]
+    simpan = simpan + [0]
+    {
+        var a = a
+        simpan = a
+    }
+    a[0] = 999
+    wok(a, simpan)
+}
+"#),
+    ("for atas lokal yang ditulis closure dan larik bersarang (AGI-20261202-07)", r#"package main
+pub fn main() {
+    var a = [10, 20, 30]
+    a = a + [40]
+    let ubah = || { a[1] = 999 }
+    var h1 = []
+    for i, v in a {
+        if i == 0 { ubah() }
+        h1 = h1 + [v]
+    }
+    var b = [[1, 2], [3, 4]]
+    b = b + [[5, 6]]
+    var h2 = []
+    for i, v in b {
+        if i == 0 { b[1][0] = 888 }
+        h2 = h2 + [v[0]]
+    }
+    wok(h1, h2, a, b)
+}
+"#),
+    ("defer sebar atas var modul berisi fungsi (AGI-20261202-08)", r#"package main
+fn satu(a: int) { wok("satu", a) }
+fn dua(a: int) { wok("dua", a) }
+var f = satu
+fn uji() {
+    let args = [42]
+    defer f(...args)
+    f = dua
+}
+pub fn main() { uji() }
+"#),
+    ("fn panik lokal di if statis (AGI-20261202-10)", r#"package main
+pub fn main() {
+    let n = 1
+    if typeof(n) == "int" {
+        fn panik(s: string) { wok("bukan panik:", s) }
+        panik("halo")
+    }
+    wok("sesudah if")
+}
+"#),
+    ("komplemen bit atas tak bertanda (AGI-20261202-13)", r#"package main
+pub fn main() {
+    let a = 0 as u8
+    let b = 5 as u32
+    let c = 7 as u64
+    wok(~a, ~b, ~c, typeof(~a))
+}
+"#),
+    ("literal tuple dan struct atas var modul yang ditulis sesudahnya (AGI-20261202-16)", r#"package main
+struct B { pub xs: []int, pub n: int }
+var g = [1, 2, 3]
+fn ubah() -> int {
+    g[0] = 999
+    return 1
+}
+pub fn main() {
+    let t = (g, ubah())
+    g = [1, 2, 3]
+    let b = B { xs: g, n: ubah() }
+    wok(t, b)
+}
+"#),
+    ("var modul berisi fungsi membayangi bawaan (AGI-20261202-17)", r#"package main
+fn kustom(x: string) -> int { return 777 }
+var len = kustom
+pub fn main() { wok(len("abc")) }
+"#),
+    // Keputusan pemilik 2026-12-02: serialisasi menghormati visibilitas — field privat tidak bocor, tidak dibuang diam.
+    ("json::stringify menolak struct berfield privat", r#"package main
+struct Akun { pub nama: string, sandi: string }
+impl Akun { fn ke_json(self) -> string { return json::stringify(dict { nama: self.nama }) } }
+struct Titik { pub x: int, pub y: int }
+fn pesan(r) { match r { Err(g) => wok("ditolak:", g.pesan), Ok(v) => wok("lolos:", v) } }
+pub fn main() {
+    let a = Akun { nama: "bayu", sandi: "rahasia" }
+    wok(json::stringify(Titik { x: 1, y: 2 }), a.ke_json())
+    pesan(tangkap(|| json::stringify(a)))
+    pesan(tangkap(|| json::pretty([a])))
+    pesan(tangkap(|| dok::json_encode(dict { isi: a })))
+}
+"#),
+    // Keputusan pemilik 2026-12-02: `Option` berurutan seperti Rust (`None` < `Some`, lalu isinya).
+    ("urutan Option", r#"package main
+fn cari(xs: []int, n: int) -> Option<int> {
+    for i, x in xs { if x == n { return Some(i) } }
+    return None
+}
+fn pesan(r) { match r { Err(g) => wok("ditolak:", g.pesan), Ok(v) => wok("ok:", v) } }
+pub fn main() {
+    let a: Option<int> = None
+    wok(Some(1) < Some(2), Some(2) <= Some(2), None < Some(0), Some(0) > a, a >= a, Some(5) > Some(3), a < a)
+    wok(Some("b") > Some("a"), Some((1, 2)) < Some((1, 3)))
+    let xs = [5, 7, 9]
+    var hasil = [cari(xs, 9), cari(xs, 1), cari(xs, 5), cari(xs, 7)]
+    wok(hasil.sort(), arr::max(hasil), arr::min(hasil))
+    wok(hasil.sort_desc())
+    pesan(tangkap(|| Some(0.0 / 0.0) < Some(1.0)))
 }
 "#),
 ];

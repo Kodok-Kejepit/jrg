@@ -37,10 +37,14 @@ pub struct Jejak {
     tag: String,
     tutup: bool,
     atribut: String,
-    /// Isi elemen yang sedang dibaca sebagai teks mentah, dan kemajuan mencocokkan `</nama`.
+    /// Isi elemen yang sedang dibaca sebagai teks mentah, dan byte terakhirnya (huruf kecil) untuk mencari `</nama`.
     mentah: String,
-    cocok: usize,
+    jendela: Vec<u8>,
+    /// Keadaan isi `<script>` HTML5: 0 data, 1 escaped (`<!--`), 2 double-escaped (`<script` di dalamnya).
+    skrip: u8,
     strip: usize,
+    /// Komentar sudah melihat `--!`: `>` berikutnya menutupnya (HTML5 "comment end bang").
+    seru: bool,
     awal_nilai: usize,
     berisi_data: bool,
 }
@@ -48,7 +52,7 @@ pub struct Jejak {
 impl Jejak {
     pub fn baru() -> Jejak {
         Jejak { k: Keadaan::Teks, pos: 0, tag: String::new(), tutup: false, atribut: String::new(),
-                mentah: String::new(), cocok: 0, strip: 0, awal_nilai: 0, berisi_data: false }
+                mentah: String::new(), jendela: Vec::new(), skrip: 0, strip: 0, seru: false, awal_nilai: 0, berisi_data: false }
     }
 
     /// Baca bagian `out` yang belum dibaca; nilai URL berskema berbahaya diganti di `out`.
@@ -97,9 +101,14 @@ impl Jejak {
                 _ => Teks,
             },
             BukaSeru => if c == b'-' { BukaSeruMin } else if c == b'>' { Teks } else { Deklarasi },
-            BukaSeruMin => if c == b'-' { self.strip = 0; Komentar } else if c == b'>' { Teks } else { Deklarasi },
+            // `<!-->` dan `<!--->` sudah komentar yang tertutup, `--!>` juga menutup (HTML5 §13.2.5.43–52):
+            // `strip` mulai 2 supaya `>` tepat sesudah `<!--`/`<!---` menutup, seperti peramban (AGI-20261119-17).
+            BukaSeruMin => if c == b'-' { self.strip = 2; self.seru = false; Komentar } else if c == b'>' { Teks } else { Deklarasi },
             Komentar => {
-                if c == b'>' && self.strip >= 2 { Teks } else {
+                if c == b'>' && (self.strip >= 2 || self.seru) { Teks }
+                else if c == b'!' && self.strip >= 2 { self.seru = true; self.strip = 0; Komentar }
+                else {
+                    self.seru = false;
                     self.strip = if c == b'-' { self.strip + 1 } else { 0 };
                     Komentar
                 }
@@ -140,20 +149,27 @@ impl Jejak {
             },
             TanpaKutip => if spasi { DalamTag } else if c == b'>' { self.akhir_tag() } else { TanpaKutip },
             Mentah => {
-                let pola = self.mentah.as_bytes();
-                let harus = if self.cocok == 0 { b'<' } else if self.cocok == 1 { b'/' } else { pola[self.cocok - 2] };
-                if c.to_ascii_lowercase() == harus {
-                    self.cocok += 1;
-                    if self.cocok == pola.len() + 2 {
+                // `</script` baru tag penutup kalau diikuti spasi, `/` atau `>` (HTML5 §13.2.5.17): `</scriptx>`
+                // dan `"</script" + ">"` masih isi skrip. Di `<script>`, `<!-- <script>` membuat `</script>`
+                // berikutnya cuma keluar dari double-escaped, bukan menutup elemen (§13.2.5.20–32, AGI-20261201-10).
+                let skrip = self.mentah == "script";
+                if spasi || c == b'/' || c == b'>' {
+                    let j = &self.jendela;
+                    let tutup = j.len() > self.mentah.len() + 1
+                        && j.ends_with(self.mentah.as_bytes()) && j[j.len() - self.mentah.len() - 2..].starts_with(b"</");
+                    if tutup && !(skrip && self.skrip == 2) {
                         self.tutup = true;
                         self.tag = self.mentah.clone();
-                        self.cocok = 0;
-                        NamaTag
-                    } else { Mentah }
-                } else {
-                    self.cocok = if c == b'<' { 1 } else { 0 };
-                    Mentah
+                        return self.k = if c == b'>' { self.akhir_tag() } else { DalamTag };
+                    }
+                    if skrip && tutup { self.skrip = 1; }
+                    else if skrip && self.skrip == 1 && j.ends_with(b"<script") { self.skrip = 2; }
                 }
+                self.jendela.push(c.to_ascii_lowercase());
+                if self.jendela.len() > 16 { self.jendela.drain(..self.jendela.len() - 16); }
+                if skrip && self.skrip == 0 && self.jendela.ends_with(b"<!--") { self.skrip = 1; }
+                else if skrip && self.skrip > 0 && self.jendela.ends_with(b"-->") { self.skrip = 0; }
+                Mentah
             }
             Kutip(_) => unreachable!("Kutip ditangani di maju"),
         };
@@ -162,7 +178,8 @@ impl Jejak {
     fn akhir_tag(&mut self) -> Keadaan {
         if !self.tutup && matches!(self.tag.as_str(), "script" | "style" | "textarea" | "title") {
             self.mentah = self.tag.clone();
-            self.cocok = 0;
+            self.jendela.clear();
+            self.skrip = 0;
             Keadaan::Mentah
         } else {
             Keadaan::Teks
@@ -217,29 +234,27 @@ pub fn url_aman(nilai: &str) -> bool {
     }
 }
 
-/// Entitas yang dipakai peloloskan dan entitas angka — sekali, seperti peramban membaca atribut.
+/// Entitas yang dipakai peloloskan dan entitas angka — sekali, seperti peramban membaca atribut. Entitas angka
+/// mengikuti HTML5: digit sebanyak apa pun, `;` boleh tidak ada, di luar Unicode jadi U+FFFD (AGI-20261201-10).
 fn urai_entitas(s: &str) -> String {
     let mut o = String::with_capacity(s.len());
     let mut sisa = s;
     while let Some(i) = sisa.find('&') {
         o.push_str(&sisa[..i]);
         let ekor = &sisa[i + 1..];
+        if let Some((c, n)) = entitas_angka(ekor) {
+            o.push(c);
+            sisa = &ekor[n..];
+            continue;
+        }
         let akhir = ekor.find(';').filter(|&j| j <= 10);
         let ganti = akhir.and_then(|j| {
-            let nama = &ekor[..j];
-            let c = match nama {
-                "amp" => Some('&'), "lt" => Some('<'), "gt" => Some('>'), "quot" => Some('"'),
-                "apos" => Some('\''), "colon" => Some(':'), "Tab" => Some('\t'), "NewLine" => Some('\n'),
-                _ => {
-                    let angka = nama.strip_prefix('#')?;
-                    let n = match angka.strip_prefix(['x', 'X']) {
-                        Some(h) => u32::from_str_radix(h, 16).ok()?,
-                        None => angka.parse::<u32>().ok()?,
-                    };
-                    char::from_u32(n)
-                }
+            let c = match &ekor[..j] {
+                "amp" => '&', "lt" => '<', "gt" => '>', "quot" => '"',
+                "apos" => '\'', "colon" => ':', "Tab" => '\t', "NewLine" => '\n',
+                _ => return None,
             };
-            c.map(|c| (c, j))
+            Some((c, j))
         });
         match ganti {
             Some((c, j)) => { o.push(c); sisa = &ekor[j + 1..]; }
@@ -248,6 +263,25 @@ fn urai_entitas(s: &str) -> String {
     }
     o.push_str(sisa);
     o
+}
+
+/// `#58`, `#x3a;`, `#00000000058;` sesudah `&`: karakternya dan jumlah byte yang dipakai.
+fn entitas_angka(ekor: &str) -> Option<(char, usize)> {
+    let b = ekor.as_bytes();
+    if b.first() != Some(&b'#') { return None; }
+    let heksa = matches!(b.get(1), Some(b'x' | b'X'));
+    let awal = if heksa { 2 } else { 1 };
+    let basis = if heksa { 16 } else { 10 };
+    let mut n: u32 = 0;
+    let mut i = awal;
+    while let Some(d) = b.get(i).and_then(|&c| (c as char).to_digit(basis)) {
+        n = n.saturating_mul(basis).saturating_add(d);
+        i += 1;
+    }
+    if i == awal { return None; }
+    if b.get(i) == Some(&b';') { i += 1; }
+    let c = if n == 0 { '\u{FFFD}' } else { char::from_u32(n).unwrap_or('\u{FFFD}') };
+    Some((c, i))
 }
 
 #[cfg(test)]
@@ -265,5 +299,30 @@ mod tes {
         }
         // Data yang sudah diloloskan dibaca SEKALI: `&amp;colon;` adalah teks, bukan `:`.
         assert!(url_aman("javascript&amp;colon;x"));
+        // AGI-20261201-10: entitas angka bernol panjang atau tanpa `;`.
+        for bahaya in ["javascript&#00000000058;x", "&#00000000106;avascript:x", "javascript&#58x", "javascript&#x3ax",
+                       "javascript&#X3A;x"] {
+            assert!(!url_aman(bahaya), "{:?}", bahaya);
+        }
+        assert!(url_aman("/a?b=1&#99999999999999;") && url_aman("a&#"));
+    }
+
+    fn sesudah(templat: &str) -> Result<(), String> {
+        let mut j = Jejak::baru();
+        let mut out = templat.to_string();
+        j.maju(&mut out);
+        j.periksa_nilai("u")
+    }
+
+    #[test]
+    fn skrip_double_escaped_tetap_skrip() {
+        for t in ["<script>/* <!-- <script> </script> */ var x = ", "<script><!--<script>a</SCRIPT/>b",
+                  "<script>a", "<script><!-- </scriptx> "] {
+            assert!(sesudah(t).is_err(), "{:?}", t);
+        }
+        for t in ["<script>a</script>", "<script><!-- a </script>", "<script><!-- <script> --> </script>",
+                  "<script><!--> <script> </script>", "<style><!-- <script> </style>"] {
+            assert!(sesudah(t).is_ok(), "{:?}", t);
+        }
     }
 }

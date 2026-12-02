@@ -44,11 +44,15 @@ pub(crate) fn coba_osr(vm: &mut Vm) -> Result<(), VmError> {
     jalankan(vm, KEMBALI_TIDAK).map(|_| ())
 }
 
+/// Kode `Masuk` untuk bulat di luar 64 bit bertanda dan di luar 0..2^64: kode yang dikompilasi untuk `Lebar` 0..2^64
+/// (6, dengan bit `sempit`) tidak pernah dipakai nilai seperti itu.
+const LEBAR_LUAS: u8 = 70;
+
 /// Kode jenis `layak::Jenis` nilai VM (`kode_jenis(jenis_nilai(v))`) tanpa melewati `Jenis`.
 #[inline]
 fn kode_nilai(v: &VmValue) -> u8 {
     match v {
-        VmValue::Int(n) => if i64::try_from(*n).is_ok() { 1 } else { 6 },
+        VmValue::Int(n) => if i64::try_from(*n).is_ok() { 1 } else if u64::try_from(*n).is_ok() { 6 } else { LEBAR_LUAS },
         VmValue::Bool(_) => 2,
         VmValue::Nil => 3,
         VmValue::Float(_) => 5,
@@ -81,13 +85,17 @@ fn kode_untuk(vm: &Vm, func: &Arc<VmFunction>, ip: usize, kembali: u8, basis: us
         Some(VmValue::Function(g)) => Some(Arc::clone(g)),
         _ => None,
     };
-    let kode = super::modul::kompilasi(func, ip, &jenis, kembali, &cari);
+    // `Lebar` 0..2^64 di posisi masuk: kodenya boleh menganggap 64 bit atasnya nol (`jir::turun`, parameter sempit).
+    let sempit = isi.iter().enumerate().take(64)
+        .filter(|(_, v)| kode_nilai(v) == 6).fold(0u64, |m, (i, _)| m | 1 << i);
+    let kode = super::modul::kompilasi(func, ip, &jenis, kembali, sempit, &cari);
     // Bentuk lain jarang menolong fungsi yang sudah gagal sekali (J6 memakai umpan tipe untuk itu).
     if kode.is_none() && kembali == KEMBALI_SKALAR {
         pj.panggilan_mati.store(true, Ordering::Relaxed);
     }
     let m: &'static Masuk = Box::leak(Box::new(Masuk {
-        ip: ip as u32, kembali, versi, jenis: jenis.iter().map(|j| kode_jenis(*j)).collect(), kode, epoch,
+        ip: ip as u32, kembali, versi, epoch, kode,
+        jenis: jenis.iter().zip(isi).map(|(j, v)| if *j == Jenis::Lebar { kode_nilai(v) } else { kode_jenis(*j) }).collect(),
     }));
     pintu.push(m);
     pj.cepat.store(m as *const Masuk as *mut Masuk, Ordering::Release);

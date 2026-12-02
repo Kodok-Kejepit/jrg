@@ -159,10 +159,16 @@ impl Codegen {
                 self.emit(format!("store i8 {}, ptr {}", if semua { 1 } else { 0 }, slot));
                 let f = f.clone();
                 self.loop_hof(&data, &n, elem, move |cg, v| {
+                    // Berhenti memanggil predikat begitu jawabannya pasti, seperti `find` dan acuan (AGI-20261120-01):
+                    // `[1, 0].any(|x| 10 / x > 0)` dulu tetap memanggilnya atas 0.
+                    let (kini, pasti) = (cg.load_place(&slot_k, &JrgType::Bool), cg.fresh("hofp."));
+                    cg.emit(format!("{} = icmp eq i8 {}, {}", pasti, kini.text, if semua { 0 } else { 1 }));
+                    let (cek, usai) = (cg.fresh_label("hof.cek."), cg.fresh_label("hof.usai."));
+                    cg.terminate(format!("br i1 {}, label %{}, label %{}", pasti, usai, cek));
+                    cg.start_block(cek);
                     let r = cg.panggil_hof(&f, &[v])?;
                     let b = cg.to_i1(&r);
                     let ubah = cg.fresh_label("hof.ubah.");
-                    let usai = cg.fresh_label("hof.usai.");
                     if semua {
                         cg.terminate(format!("br i1 {}, label %{}, label %{}", b, usai, ubah));
                     } else {
@@ -228,7 +234,7 @@ impl Codegen {
     /// Turunkan argumen fungsi sebuah HOF, dengan tipe parameternya sudah
     /// diketahui tapi tipe hasilnya belum.
     /// `Err` di dalam berarti kalimat acuan yang diucapkan saat fungsinya dipanggil.
-    fn turunkan_fungsi_arg(&mut self, e: &Expr, ptys: &[JrgType], span: Span)
+    pub(crate) fn turunkan_fungsi_arg(&mut self, e: &Expr, ptys: &[JrgType], span: Span)
         -> Result<Result<Val, String>, String>
     {
         // `is_move` DIBACA, bukan dibuang lewat `..`.
@@ -282,12 +288,14 @@ impl Codegen {
                 Ok(Err(Self::pesan_aritas_hof(&n, &nama, ptys.len())))
             }
             JrgType::Fn(..) => Ok(Ok(v)),
+            // Nilai yang jenisnya baru diketahui saat jalan (parameter tanpa anotasi): celah backend, bukan "bukan fungsi".
+            JrgType::Any => Err(super::galat::tandai(e.span(), PESAN_FUNGSI_BERTAG.to_string())),
             lain => Ok(Err(crate::interpreter::pesan_bukan_fungsi(&lain.nama_typeof()))),
         }
     }
 
     /// Kalimat acuan untuk fungsi yang dipanggil dengan `diberi` argumen.
-    fn pesan_aritas_hof(fnama: &str, param: &[String], diberi: usize) -> String {
+    pub(crate) fn pesan_aritas_hof(fnama: &str, param: &[String], diberi: usize) -> String {
         if param.len() > diberi {
             crate::interpreter::pesan_parameter_wajib(fnama, &param[diberi], diberi + 1)
         } else {
@@ -347,3 +355,8 @@ impl Codegen {
         Ok(())
     }
 }
+
+/// Callback yang tersimpan sebagai nilai bertag: tipe parameternya tidak diketahui saat kompilasi.
+pub(crate) const PESAN_FUNGSI_BERTAG: &str = "fungsi yang diserahkan lewat nilai tanpa tipe tetap (mis. parameter tanpa \
+    anotasi yang diisi fungsi atau bawaan) belum bisa dipanggil di backend LLVM: tipe parameternya baru diketahui saat \
+    jalan; beri parameternya anotasi `fn(..) -> ..`. Interpreter dan `--vm` mendukungnya";

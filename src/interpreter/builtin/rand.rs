@@ -71,7 +71,7 @@ impl Interpreter {
                     Value::Array(a) => a,
                     o => return runtime_err!("{}", crate::interpreter::pesan_arg_harus_array("rand::sample", 1, &o.type_name())),
                 };
-                let n = crate::interpreter::eval_expr::cacah_untuk("rand::sample", &args[1])?.min(arr.len());
+                let n = crate::interpreter::eval_expr::jumlah_untuk("rand::sample", "jumlah", &args[1])?.min(arr.len());
                 let mut idxs: Vec<usize> = (0..arr.len()).collect();
                 fisher_yates_shuffle(&mut idxs);
                 Ok(Value::Array(idxs.into_iter().take(n).map(|i| arr[i].clone()).collect()))

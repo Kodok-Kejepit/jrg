@@ -1,7 +1,7 @@
 // src/llvm/codegen_dict.rs — llvm/codegen_dict.rs — namespace `dict::` dan literal `{ "k": v }`.
 
 use crate::lexer::Span;
-use crate::parser::{Block, Expr, Ident};
+use crate::parser::{Block, Expr, Ident, LitKind};
 
 use super::codegen::{Codegen, LoopCtx, Val};
 use super::types::JrgType;
@@ -116,7 +116,10 @@ impl Codegen {
         let vp = self.fresh("dktv.");
         self.emit(format!("{} = getelementptr {}, ptr {}, i64 {}, i32 1", vp, pl, data, iv.text));
         let v = self.load_place(&vp, vty);
-        let kotak = self.coerce(&v, ke);
+        // Nilai bertag menuju tipe agregat ber-isi buram dibuka sampai ke dalam (`buka_any`).
+        let kotak = if v.ty == JrgType::Any && *ke != JrgType::Any {
+            self.buka_any(&v, ke, crate::lexer::Span { lo: crate::lexer::BytePos(0), hi: crate::lexer::BytePos(0), file_id: 0 }).ok()?
+        } else { self.coerce(&v, ke) };
         if kotak.ty != *ke { return None; }
         let dk = self.fresh("dktdk.");
         self.emit(format!("{} = getelementptr {}, ptr {}, i64 {}, i32 0", dk, pb, buf, iv.text));
@@ -251,14 +254,25 @@ impl Codegen {
         // Kumpulkan (kunci, ekspresi nilai) tanpa menurunkan apa pun dulu —
         // tipe nilainya baru bisa disatukan sesudah semuanya terlihat.
         let mut pasangan: Vec<(&Expr, &Expr)> = Vec::with_capacity(elems.len());
-        for e in elems {
-            let Expr::Array { elems: kv, .. } = e else {
-                return Err(super::galat::tandai(span,
-                    "tiap pasangan dict harus berbentuk `[kunci, nilai]`".to_string()));
+        for (i, e) in elems.iter().enumerate() {
+            // Pasangan boleh array ATAU tuple, seperti acuan; bentuk salah yang terlihat di literal gagal SAAT JALAN
+            // dengan kalimat acuan (dulu ditolak saat kompilasi dengan kalimat sendiri).
+            let kv = match e {
+                Expr::Array { elems: kv, .. } | Expr::Tuple { elems: kv, .. } => kv,
+                Expr::Literal(lit, _) => {
+                    let t = match lit { LitKind::Int(_) => "int", LitKind::Float(_) => "float", LitKind::Bool(_) => "bool",
+                                        LitKind::Rune(_) => "rune", _ => "string" };
+                    return self.gagal_sesudah_argumen(
+                        &crate::interpreter::pesan_bukan_pasangan("dict::from_pairs", i, t), elems)
+                    .map(|_| { let t = harap.cloned().unwrap_or(JrgType::Dict(Box::new(JrgType::Any))); self.zero_value(&t) });
+                }
+                _ => return Err(super::galat::tandai(span,
+                    "tiap pasangan dict harus berbentuk `[kunci, nilai]`".to_string())),
             };
             if kv.len() != 2 {
-                return Err(super::galat::tandai(span,
-                    "tiap pasangan dict harus punya tepat 2 unsur".to_string()));
+                return self.gagal_sesudah_argumen(
+                    &crate::interpreter::pesan_pasangan_bukan_dua("dict::from_pairs", i, kv.len()), elems)
+                    .map(|_| { let t = harap.cloned().unwrap_or(JrgType::Dict(Box::new(JrgType::Any))); self.zero_value(&t) });
             }
             pasangan.push((&kv[0], &kv[1]));
         }
@@ -317,6 +331,17 @@ impl Codegen {
                 }
             }).collect()
         } else { Vec::new() };
+        // Kunci kembar: yang TERAKHIR menang, seperti `jrg_dict_build` saat jalan; kunci bukan literal bisa menimpa apa
+        // pun, jadi tabelnya tidak dipakai (bacaan lewat tag) — AGI-20261120-14.
+        let semua_literal = pasangan.iter().all(|(ke, _)| matches!(ke,
+            Expr::Literal(crate::parser::LitKind::Str(_), _) | Expr::Literal(crate::parser::LitKind::RawStr(_), _)));
+        let tabel_kunci: Vec<(String, JrgType)> = if !semua_literal { Vec::new() } else {
+            let mut t: Vec<(String, JrgType)> = Vec::new();
+            for (k, ty) in tabel_kunci {
+                match t.iter_mut().find(|(n, _)| *n == k) { Some(x) => x.1 = ty, None => t.push((k, ty)) }
+            }
+            t
+        };
 
         let jumlah = pasangan.len();
         let buf = self.buffer_pasangan(&jumlah.to_string(), &vty);
@@ -629,7 +654,14 @@ impl Codegen {
         self.emit(format!("{} = icmp sge i64 {}, 0", ada, idx));
         let l_ada = self.fresh_label("drada.");
         let l_end = self.fresh_label("drend.");
-        self.terminate(format!("br i1 {}, label %{}, label %{}", ada, l_ada, l_end));
+        // Kunci yang tidak ada: hasilnya tetap dict BARU — dulu penyangga `d` dijawab apa adanya, dan menulis ke
+        // hasilnya mengubah `let d` pemanggil (AGI-20261120-04).
+        let l_tidak = self.fresh_label("drtidak.");
+        self.terminate(format!("br i1 {}, label %{}, label %{}", ada, l_ada, l_tidak));
+        self.start_block(l_tidak);
+        let salinan = self.salin_dalam(&d);
+        self.emit(format!("store %JrgDict {}, ptr {}", salinan.text, slot));
+        self.terminate(format!("br label %{}", l_end));
 
         self.start_block(l_ada);
         self.ensure_extern(

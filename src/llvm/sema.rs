@@ -99,8 +99,13 @@ impl GlobalTables {
         let mut tunggu = Vec::new();
         for (tipe, tr) in std::mem::take(&mut self.impl_trait) {
             let Some(daftar) = self.default_trait.get(&tr).cloned() else { tunggu.push((tipe, tr)); continue };
+            // Method `impl` milik leluhur menang atas default trait, seperti acuan (AGI-20261120-22).
+            let leluhur: Vec<String> = self.silsilah(&tipe).into_iter().skip(1).collect();
+            let dari_leluhur = |n: &str, impls: &HashMap<String, HashMap<String, Rc<FnDecl>>>| leluhur.iter()
+                .any(|l| impls.get(l).is_some_and(|m| m.contains_key(n)));
+            let pakai: Vec<_> = daftar.into_iter().filter(|f| !dari_leluhur(&f.name, &self.impls)).collect();
             let bucket = self.impls.entry(tipe).or_insert_with(HashMap::new);
-            for f in daftar {
+            for f in pakai {
                 bucket.entry(f.name.clone()).or_insert(f);
             }
         }
@@ -308,7 +313,8 @@ pub fn resolve_type_expr(te: &TypeExpr, ctx: &TypeResolveCtx) -> Result<JrgType,
         }
         TypeExpr::Pointer(p) => resolve_type_expr(&p.inner, ctx), // v1: raw pointers behave like their pointee's owning value; see mod.rs notes
         TypeExpr::Ownership(o) => resolve_type_expr(&o.inner, ctx), // ownership qualifiers parsed, not yet semantically enforced (see LIMITATIONS)
-        TypeExpr::Map(_) => Err("tipe `map` belum didukung backend LLVM".into()),
+        // `map[K]V` gaya Go: dict yang kuncinya bentuk tampil, seperti di dua mesin lain.
+        TypeExpr::Map(m) => Ok(JrgType::Dict(Box::new(resolve_type_expr(&m.val, ctx)?))),
         TypeExpr::Chan(c) => Ok(JrgType::Chan(Box::new(resolve_type_expr(&c.elem, ctx)?))),
         TypeExpr::Fn(f) => {
             if !f.generics.params.is_empty() {
@@ -379,7 +385,9 @@ fn resolve_named(nt: &NamedType, ctx: &TypeResolveCtx) -> Result<JrgType, String
         "str" | "string" | "String" => Ok(JrgType::Str),
         // Handle milik `jrgc` (lewat jembatan) dan nama `typeof` yang tidak punya tata letak di sini:
         // nilainya bertag, tipenya dibawa saat jalan.
-        "Canvas" | "canvas" | "tuple" | "function" | "closure" | "native_fn" => Ok(JrgType::Any),
+        // Pegangan `Canvas::` native (`codegen_kanvas`).
+        "Canvas" | "canvas" => Ok(JrgType::Struct(super::codegen_kanvas::LABEL_KANVAS.to_string())),
+        "tuple" | "function" | "closure" | "native_fn" => Ok(JrgType::Any),
         // Tidak bisa ditulis pemakai (`$`): parameter konstruktor generik sebagai nilai.
         "$campur" => Ok(JrgType::Any),
         // Handle dan rekaman `jrgc` yang sampai lewat jembatan (`req: DokRequest`), kecuali program

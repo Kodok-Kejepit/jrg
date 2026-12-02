@@ -25,9 +25,9 @@ pub enum VmValue {
     /// Jendela/kanvas gambar.
     Canvas(crate::canvas::CanvasHandle),
     Str(Arc<String>),
-    Array(Arc<Mutex<Vec<VmValue>>>),
+    Array(Arc<Mutex<Larik>>),
     /// Penyimpanannya sama dengan array, supaya elemennya bisa ditulis lewat jalur `Pinjam*`.
-    Tuple(Arc<Mutex<Vec<VmValue>>>),
+    Tuple(Arc<Mutex<Larik>>),
     /// Dict, instance struct, dan enum — jenisnya di `Peta::label`, bukan di isinya.
     Map(Arc<Peta>),
     Function(Arc<VmFunction>),
@@ -51,6 +51,75 @@ pub enum VmValue {
     /// Konstruktor varian enum ber-payload sebagai NILAI (`Some`, `E::A`) —
     /// padanan `Value::EnumCtor`, jadi `arr::map(xs, Some)` jalan di dua mesin.
     Ktor(Arc<Ktor>),
+}
+
+/// Penyimpanan larik dan tuple: isinya plus penanda jenis isi untuk JIT (`JENIS_*`). Pinjaman tulis lewat `DerefMut`
+/// menolkan penanda, jadi kode yang menulis lewat jalur umum tidak perlu tahu penanda ini ada; yang memasangnya cuma
+/// `tandai_jenis` (dipanggil JIT) dan tulisan sebaris JIT yang jenisnya sama. `repr(C)`: JIT membaca `jenis` langsung.
+#[repr(C)]
+#[derive(Default, Clone)]
+pub struct Larik {
+    isi: Vec<VmValue>,
+    pub(crate) jenis: u8,
+    /// Berapa kali `tandai_jenis` memindai larik ini; dibatasi supaya larik yang terus ditulis lewat jalur umum tidak
+    /// dipindai ulang tiap kali.
+    pub(crate) pindai: u8,
+}
+
+/// Penanda jenis isi `Larik`: tak diketahui, semua bulat yang muat 64 bit, semua pecahan.
+pub const JENIS_TAK_TAHU: u8 = 0;
+pub const JENIS_BULAT: u8 = 1;
+pub const JENIS_PECAHAN: u8 = 2;
+/// Batas pindaian per larik.
+pub const PINDAI_MAKS: u8 = 4;
+
+impl Larik {
+    pub fn into_vec(self) -> Vec<VmValue> { self.isi }
+
+    /// Pindai isinya lalu pasang penandanya (kosong = tak diketahui). Jawab penandanya.
+    pub fn tandai_jenis(&mut self) -> u8 {
+        if self.jenis != JENIS_TAK_TAHU || self.pindai >= PINDAI_MAKS { return self.jenis; }
+        self.pindai += 1;
+        let j = match self.isi.first() {
+            Some(VmValue::Int(_)) if self.isi.iter().all(|v| matches!(v, VmValue::Int(n) if i64::try_from(*n).is_ok())) => JENIS_BULAT,
+            Some(VmValue::Float(_)) if self.isi.iter().all(|v| matches!(v, VmValue::Float(_))) => JENIS_PECAHAN,
+            _ => JENIS_TAK_TAHU,
+        };
+        self.jenis = j;
+        j
+    }
+}
+
+impl fmt::Debug for Larik {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result { self.isi.fmt(f) }
+}
+
+impl From<Vec<VmValue>> for Larik {
+    fn from(isi: Vec<VmValue>) -> Self { Larik { isi, jenis: JENIS_TAK_TAHU, pindai: 0 } }
+}
+
+impl FromIterator<VmValue> for Larik {
+    fn from_iter<I: IntoIterator<Item = VmValue>>(it: I) -> Self { Larik::from(it.into_iter().collect::<Vec<_>>()) }
+}
+
+impl IntoIterator for Larik {
+    type Item = VmValue;
+    type IntoIter = std::vec::IntoIter<VmValue>;
+    fn into_iter(self) -> Self::IntoIter { self.isi.into_iter() }
+}
+
+impl std::ops::Deref for Larik {
+    type Target = Vec<VmValue>;
+    #[inline]
+    fn deref(&self) -> &Vec<VmValue> { &self.isi }
+}
+
+impl std::ops::DerefMut for Larik {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut Vec<VmValue> {
+        self.jenis = JENIS_TAK_TAHU;
+        &mut self.isi
+    }
 }
 
 /// Isi `VmValue::Ktor`: varian mana yang dibangun, dan berapa payload-nya.
@@ -397,9 +466,34 @@ pub fn tunggal<T>(a: &mut Arc<T>) -> Option<&mut T> {
 
 /// Potret isi sebuah tuple. Kuncinya dilepas sebelum isinya dipakai, jadi dua tuple yang
 /// berbagi penyimpanan tidak pernah saling menunggu (kelas `x < x` di Fase URUT).
-pub fn isi_tuple(t: &Arc<Mutex<Vec<VmValue>>>) -> Vec<VmValue> {
-    t.lock().unwrap_or_else(|p| p.into_inner()).clone()
+pub fn isi_tuple(t: &Arc<Mutex<Larik>>) -> Vec<VmValue> {
+    Vec::clone(&t.lock().unwrap_or_else(|p| p.into_inner()))
 }
+
+/// Isi dua penyimpanan untuk pembanding (`==`, urutan, `arr::sort`). Kunci tidak dipegang selama isi agregat
+/// dibandingkan, karena isi itu bisa berbagi penyimpanan dengan yang sedang dikunci. Dua kunci diambil urut alamat,
+/// jadi `a == b` dan `b == a` di dua thread tidak saling menunggu (AGI-20261119-35).
+pub(crate) fn dengan_dua<T: Clone, R>(a: &Mutex<T>, b: &Mutex<T>, skalar: impl Fn(&T) -> bool,
+    f: impl FnOnce(&T, &T) -> R) -> R {
+    fn kunci<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> { m.lock().unwrap_or_else(|p| p.into_inner()) }
+    if std::ptr::eq(a, b) {
+        let g = kunci(a);
+        if skalar(&g) { return f(&g, &g); }
+        let s = g.clone();
+        drop(g);
+        return f(&s, &s);
+    }
+    let (ga, gb) = if (a as *const Mutex<T>) < (b as *const Mutex<T>) { let x = kunci(a); (x, kunci(b)) }
+        else { let y = kunci(b); (kunci(a), y) };
+    if skalar(&ga) && skalar(&gb) { return f(&ga, &gb); }
+    let (sa, sb) = (ga.clone(), gb.clone());
+    drop((ga, gb));
+    f(&sa, &sb)
+}
+
+/// Larik tanpa isi yang bisa beralias: aman dibandingkan sambil dikunci.
+pub(crate) fn larik_skalar(v: &Larik) -> bool { v.iter().all(|e| !e.bisa_beralias()) }
+fn peta_skalar(p: &IsiPeta) -> bool { p.values().all(|e| !e.bisa_beralias()) }
 
 impl VmValue {
     /// Salinan yang benar-benar TERPISAH dari aslinya.
@@ -438,7 +532,7 @@ impl VmValue {
     pub fn pisahkan(&mut self) {
         match self {
             VmValue::Array(a) if Arc::strong_count(a) > 1 => {
-                let isi = a.lock().unwrap_or_else(|p| p.into_inner()).clone();
+                let isi = a.lock().unwrap_or_else(|p| p.into_inner()).to_vec();
                 *self = VmValue::array(isi);
             }
             VmValue::Map(m) if Arc::strong_count(m) > 1 => {
@@ -456,9 +550,28 @@ impl VmValue {
         }
     }
 
-    pub fn str(s: impl Into<String>) -> Self { VmValue::Str(Arc::new(s.into())) }
-    pub fn array(v: Vec<VmValue>)    -> Self { VmValue::Array(Arc::new(Mutex::new(v))) }
-    pub fn tuple(v: Vec<VmValue>)    -> Self { VmValue::Tuple(Arc::new(Mutex::new(v))) }
+    /// Kotak `Arc` teks dipakai ulang dari `CADANGAN_TEKS` kalau ada (diisi `jit::lambat::buang`).
+    pub fn str(s: impl Into<String>) -> Self {
+        let s = s.into();
+        match CADANGAN_TEKS.with(|c| c.borrow_mut().pop()) {
+            Some(mut a) => {
+                *tunggal(&mut a).expect("cadangan teks milik tunggal") = s;
+                VmValue::Str(a)
+            }
+            None => VmValue::Str(Arc::new(s)),
+        }
+    }
+    /// Teks yang ditulis `f` ke kotak dan penyangga cadangan (`CADANGAN_TEKS`, dikosongkan dulu) kalau ada:
+    /// hasil `str_ops::inti::*_ke` tanpa alokasi baru. Galat `f` melepas kotaknya biasa.
+    pub fn str_tulis<E>(f: impl FnOnce(&mut String) -> Result<(), E>) -> Result<Self, E> {
+        let mut a = CADANGAN_TEKS.with(|c| c.borrow_mut().pop()).unwrap_or_default();
+        let s = tunggal(&mut a).expect("cadangan teks milik tunggal");
+        s.clear();
+        f(s)?;
+        Ok(VmValue::Str(a))
+    }
+    pub fn array(v: Vec<VmValue>)    -> Self { VmValue::Array(Arc::new(Mutex::new(v.into()))) }
+    pub fn tuple(v: Vec<VmValue>)    -> Self { VmValue::Tuple(Arc::new(Mutex::new(v.into()))) }
     pub fn function(f: VmFunction)   -> Self { VmValue::Function(Arc::new(f)) }
     /// Dict biasa.
     pub fn map<K: Into<Kunci>>(m: impl IntoIterator<Item = (K, VmValue)>) -> Self {
@@ -660,7 +773,7 @@ impl VmValue {
             (VmValue::Float(a), VmValue::Int(b))   => Ok(VmValue::Float(a + *b as f64)),
             // Array + array = gabung (fitur interpreter sejak Phase 5C).
             (VmValue::Array(a), VmValue::Array(b)) => {
-                let mut isi = a.lock().unwrap_or_else(|p| p.into_inner()).clone();
+                let mut isi = a.lock().unwrap_or_else(|p| p.into_inner()).to_vec();
                 isi.extend(b.lock().unwrap_or_else(|p| p.into_inner()).iter().cloned());
                 Ok(VmValue::array(isi))
             }
@@ -820,8 +933,8 @@ impl VmValue {
             (VmValue::Rune(a),  VmValue::Rune(b))   => a == b,
             (VmValue::Ptr(a),   VmValue::Ptr(b))    => a == b,
             (VmValue::Float(a), VmValue::Float(b))  => a == b,
-            (VmValue::Int(a),   VmValue::Float(b))  => (*a as f64) == *b,
-            (VmValue::Float(a), VmValue::Int(b))    => *a == (*b as f64),
+            (VmValue::Int(a),   VmValue::Float(b))  => crate::interpreter::banding_bulat_pecahan(*a, *b) == Some(std::cmp::Ordering::Equal),
+            (VmValue::Float(a), VmValue::Int(b))    => crate::interpreter::banding_bulat_pecahan(*b, *a) == Some(std::cmp::Ordering::Equal),
             (VmValue::Str(a),   VmValue::Str(b))    => a == b,
             // Dua array numerik sama kalau ISINYA sama — sama seperti `Value::Array`,
             // dan bukan sekadar kalau kebetulan berbagi penyimpanan.
@@ -830,17 +943,10 @@ impl VmValue {
             // dua jendela berbeda yang kebetulan menampilkan hal yang sama
             // tetap dua jendela. Aturan yang sama dengan interpreter.
             (VmValue::Canvas(a), VmValue::Canvas(b)) => Arc::ptr_eq(a, b),
-            (VmValue::Array(a), VmValue::Array(b))  => {
-                // Penyimpanan yang SAMA dikunci sekali lalu dibandingkan dengan dirinya: siapa
-                // pemilik penyimpanannya tidak boleh terlihat — `[NaN] == [NaN]` itu `false`.
-                if Arc::ptr_eq(a, b) {
-                    let g = a.lock().unwrap();
-                    return semua_vm_eq(g.iter(), g.iter());
-                }
-                let a = a.lock().unwrap();
-                let b = b.lock().unwrap();
-                a.len() == b.len() && semua_vm_eq(a.iter(), b.iter())?
-            }
+            // Penyimpanan yang SAMA tetap dibandingkan isinya: siapa pemiliknya tidak boleh terlihat —
+            // `[NaN] == [NaN]` itu `false`.
+            (VmValue::Array(a), VmValue::Array(b))  => dengan_dua(a, b, larik_skalar,
+                |a, b| Ok::<_, String>(a.len() == b.len() && semua_vm_eq(a.iter(), b.iter())?))?,
             (VmValue::Tuple(a), VmValue::Tuple(b))  => {
                 let (a, b) = (isi_tuple(a), isi_tuple(b));
                 a.len() == b.len() && semua_vm_eq(a.iter(), b.iter())?
@@ -851,9 +957,10 @@ impl VmValue {
                     if let Label::Enum { payload: Some(p), .. } = &a.label {
                         if !p.vm_eq(p)? { return Ok(false); }
                     }
-                    let g = a.lock().unwrap();
-                    for v in g.values() { if !v.vm_eq(v)? { return Ok(false); } }
-                    return Ok(true);
+                    return dengan_dua(&a.isi, &b.isi, peta_skalar, |g, _| {
+                        for v in g.values() { if !v.vm_eq(v)? { return Ok(false); } }
+                        Ok(true)
+                    });
                 }
                 let label_sama = match (&a.label, &b.label) {
                     (Label::Dict, Label::Dict) => true,
@@ -867,24 +974,24 @@ impl VmValue {
                     _ => false,
                 };
                 if !label_sama { return Ok(false); }
-                let ga = a.lock().unwrap();
-                let gb = b.lock().unwrap();
-                if ga.len() != gb.len() { return Ok(false); }
-                let mut sama = true;
-                for (k, v) in ga.iter() {
-                    match gb.get(k) {
-                        Some(other) if v.vm_eq(other)? => {}
-                        _ => { sama = false; break; }
+                dengan_dua(&a.isi, &b.isi, peta_skalar, |ga, gb| {
+                    if ga.len() != gb.len() { return Ok::<_, String>(false); }
+                    for (k, v) in ga.iter() {
+                        match gb.get(k) {
+                            Some(other) if v.vm_eq(other)? => {}
+                            _ => return Ok(false),
+                        }
                     }
-                }
-                sama
+                    Ok(true)
+                })?
             }
             (VmValue::Channel(a), VmValue::Channel(b)) => a.sama(b),
             (VmValue::Sinkron(a), VmValue::Sinkron(b)) => a.sama(b),
             (VmValue::Asing(a), VmValue::Asing(b)) => a.sama(b),
             // Membandingkan binding = membandingkan nilai yang disimpannya.
-            (VmValue::Cell(a), _) => a.lock().unwrap_or_else(|p| p.into_inner()).vm_eq(rhs)?,
-            (_, VmValue::Cell(b)) => self.vm_eq(&b.lock().unwrap_or_else(|p| p.into_inner()))?,
+            // Isinya diambil dulu: kunci sel tidak dipegang selama sisi lain (bisa sel yang sama) dibandingkan.
+            (VmValue::Cell(a), _) => { let v = a.lock().unwrap_or_else(|p| p.into_inner()).clone(); v.vm_eq(rhs)? }
+            (_, VmValue::Cell(b)) => { let v = b.lock().unwrap_or_else(|p| p.into_inner()).clone(); self.vm_eq(&v)? }
             _ => false,
         })
     }
@@ -905,23 +1012,24 @@ impl VmValue {
         let r = match (self, rhs) {
             (VmValue::Int(a),   VmValue::Int(b))   => Some(a.cmp(b)),
             (VmValue::Float(a), VmValue::Float(b)) => a.partial_cmp(b),
-            (VmValue::Int(a),   VmValue::Float(b)) => (*a as f64).partial_cmp(b),
-            (VmValue::Float(a), VmValue::Int(b))   => a.partial_cmp(&(*b as f64)),
+            (VmValue::Int(a),   VmValue::Float(b)) => crate::interpreter::banding_bulat_pecahan(*a, *b),
+            (VmValue::Float(a), VmValue::Int(b))   => crate::interpreter::banding_bulat_pecahan(*b, *a).map(|o| o.reverse()),
             (VmValue::Str(a),   VmValue::Str(b))   => Some(a.as_str().cmp(b.as_str())),
             (VmValue::Rune(a),  VmValue::Rune(b))  => Some(a.cmp(b)),
-            (VmValue::Array(x), VmValue::Array(y)) => {
-                // Penyimpanan yang sama dikunci SEKALI: mengunci Mutex yang sama dua kali
-                // menggantung selamanya.
-                if Arc::ptr_eq(x, y) {
-                    let g = x.lock().unwrap_or_else(|p| p.into_inner());
-                    banding_leksikografis(&g, &g)?
-                } else {
-                    let (xa, ya) = (x.lock().unwrap_or_else(|p| p.into_inner()),
-                                    y.lock().unwrap_or_else(|p| p.into_inner()));
-                    banding_leksikografis(&xa, &ya)?
+            (VmValue::Array(x), VmValue::Array(y)) => dengan_dua(x, y, larik_skalar, |xa, ya| banding_leksikografis(xa, ya))?,
+            (VmValue::Tuple(x), VmValue::Tuple(y)) => banding_leksikografis(&isi_tuple(x), &isi_tuple(y))?,
+            // `Option` seperti Rust: `None` < `Some`, lalu isinya (keputusan pemilik 2026-12-02).
+            (VmValue::Map(_), VmValue::Map(_)) if opsi(self).is_some() && opsi(rhs).is_some() => {
+                match (opsi(self).flatten(), opsi(rhs).flatten()) {
+                    // Isi yang tak sebanding (termasuk NaN) membatalkan pembandingan, seperti elemen tuple.
+                    (Some(x), Some(y)) => match crate::stdlib::koleksi::cmp_vm(x, y) {
+                        Some(o) => Some(o),
+                        None => return Err(crate::interpreter::pesan_banding(
+                            x.type_name_penuh().as_str(), y.type_name_penuh().as_str())),
+                    },
+                    (x, y) => Some(x.is_some().cmp(&y.is_some())),
                 }
             }
-            (VmValue::Tuple(x), VmValue::Tuple(y)) => banding_leksikografis(&isi_tuple(x), &isi_tuple(y))?,
             _ => return Err(crate::interpreter::pesan_banding(
                 self.type_name_penuh().as_str(), rhs.type_name_penuh().as_str())),
         };
@@ -970,7 +1078,7 @@ pub fn posisi_vm_eq<'a>(
 /// `any` versi boleh-gagal, sisi VM.
 /// `posisi_vm_eq` atas array milik penunjuk, tanpa menyalin seluruh isinya: kunci diambil sebentar per
 /// elemen (bukan selama `vm_eq`, yang bisa mengunci array yang sama — `arr::index_of(a, a)`).
-pub fn posisi_vm_eq_di(v: &std::sync::Mutex<Vec<VmValue>>, t: &VmValue) -> Result<Option<usize>, String> {
+pub fn posisi_vm_eq_di(v: &std::sync::Mutex<Larik>, t: &VmValue) -> Result<Option<usize>, String> {
     let mut i = 0;
     loop {
         let Some(e) = v.lock().unwrap_or_else(|p| p.into_inner()).get(i).cloned() else { return Ok(None) };
@@ -1098,3 +1206,22 @@ pub fn jumlah_karakter(s: &str) -> usize {
     let b = s.as_bytes();
     if b.len() < 32 && (b.is_empty() || prefiks_ascii(b, b.len())) { b.len() } else { s.chars().count() }
 }
+
+/// `Option` sebagai `Some(isi)`/`None` di dalam `Some(..)`; `None` kalau bukan `Option` sama sekali.
+pub(crate) fn opsi(v: &VmValue) -> Option<Option<&VmValue>> {
+    match v.bagian_enum() {
+        Some(("Option", "Some", Some(p))) => Some(Some(p)),
+        Some(("Option", "None", None)) => Some(None),
+        _ => None,
+    }
+}
+
+thread_local! {
+    /// Teks kecil milik tunggal yang sudah dilepas kode JIT (`jit::lambat::buang`), untuk dipakai ulang kotak `Arc`
+    /// (dan buffernya, oleh `jit::lambat::tambah_kanan`) tanpa alokasi. Berbatas `CADANGAN_TEKS_MAKS` dan ukurannya.
+    pub(crate) static CADANGAN_TEKS: std::cell::RefCell<Vec<Arc<String>>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Paling banyak isi `CADANGAN_TEKS`, dan kapasitas teks terbesar yang disimpan (yang lebih besar dilepas biasa).
+pub(crate) const CADANGAN_TEKS_MAKS: usize = 16;
+pub(crate) const CADANGAN_TEKS_BYTE: usize = 256;

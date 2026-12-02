@@ -124,7 +124,7 @@ pub fn periksa(f: &Fungsi) -> Result<(), String> {
                         _ => (Tipe::I, Tipe::I),
                     };
                     tipe(*a, masuk)?;
-                    tipe(*y, masuk)?;
+                    tipe(*y, if matches!(op, Biner::BFCmp(_)) { Tipe::F } else { masuk })?;
                     definisi(*hasil, &mut ada)?;
                     tipe(*hasil, keluar)?;
                 }
@@ -159,8 +159,9 @@ pub fn periksa(f: &Fungsi) -> Result<(), String> {
                 Inst::Langkah { isi, .. } => for (_, v) in isi { pakai(*v, &ada)?; },
                 Inst::Buka { hasil, jaga: j, .. } => { jaga(j, &ada)?; definisi(*hasil, &mut ada)?; }
                 Inst::Bawaan { isi, .. } => for (_, v) in isi { pakai(*v, &ada)?; },
-                Inst::BinerVm { hasil, isi, .. } => {
+                Inst::BinerVm { hasil, isi, kanan, .. } => {
                     for (_, v) in isi { pakai(*v, &ada)?; }
+                    if let Some(super::Kanan::Bulat(n)) = kanan { pakai(*n, &ada)?; tipe(*n, Tipe::I)?; }
                     if let Some(h) = hasil { definisi(*h, &mut ada)?; tipe(*h, Tipe::I)?; }
                 }
                 Inst::MuatUpval { jaga: j, .. } => jaga(j, &ada)?,

@@ -366,3 +366,53 @@ fn hover_menjawab_dari_registry_bukan_daftar_tangan() {
     assert!(!r.contains("\"result\":null") && r.contains("str::upper"),
         "hover atas `str::upper` tidak menjawab:\n{}", r);
 }
+
+/// references/documentHighlight/rename (#1197): kemunculan dari token lexer — `luas` tidak menyeret
+/// `hitung_luas_total`, teks dan komentar tidak tersentuh, interpolasi ikut; rename yang merusak ditolak.
+#[test]
+fn referensi_dan_rename_cuma_nama_itu() {
+    if !jrgm().exists() { return; }
+    let src = concat!(
+        "package main\n",
+        "pub fn luas(a, b) { return a * b }\n",
+        "pub fn hitung_luas_total(a) { return a }\n",
+        "pub fn main() {\n",
+        "    // luas di komentar\n",
+        "    let t = \"luas\"\n",
+        "    wok(luas(2, 3), hitung_luas_total(1), \"\"\"${luas(1, 1)}\"\"\", t)\n",
+        "}\n",
+    );
+    let mut m = init();
+    m.push(buka("file:///r.jrg", src));
+    m.push(permintaan(2, "textDocument/references", &di("file:///r.jrg", 1, 8)));
+    m.push(permintaan(3, "textDocument/rename", &format!(r#"{{"textDocument":{{"uri":"file:///r.jrg"}},"position":{{"line":1,"character":8}},"newName":"luas_persegi"}}"#)));
+    m.push(permintaan(4, "textDocument/rename", &format!(r#"{{"textDocument":{{"uri":"file:///r.jrg"}},"position":{{"line":1,"character":8}},"newName":"hitung_luas_total"}}"#)));
+    m.push(permintaan(5, "textDocument/rename", &format!(r#"{{"textDocument":{{"uri":"file:///r.jrg"}},"position":{{"line":1,"character":8}},"newName":"fn"}}"#)));
+    m.push(permintaan(6, "textDocument/prepareRename", &di("file:///r.jrg", 6, 5)));
+    m.push(permintaan(7, "textDocument/documentHighlight", &di("file:///r.jrg", 6, 10)));
+    let jawab = sesi(&m);
+    let cari = |id: u32| jawab.iter().find(|j| j.contains(&format!("\"id\":{}", id))).cloned().unwrap_or_default();
+    let r = cari(2);
+    assert_eq!(r.matches("\"uri\"").count(), 3, "references `luas`: deklarasi, panggilan, interpolasi:\n{}", r);
+    let g = cari(3);
+    assert_eq!(g.matches("luas_persegi").count(), 3, "rename mengganti tiga kemunculan:\n{}", g);
+    assert!(cari(4).contains("\"error\""), "rename ke nama yang sudah dipakai harus ditolak:\n{}", cari(4));
+    assert!(cari(5).contains("\"error\""), "rename ke kata kunci harus ditolak:\n{}", cari(5));
+    assert!(cari(6).contains("\"error\"") && cari(6).contains("wok"), "bawaan tidak bisa diganti namanya:\n{}", cari(6));
+    assert_eq!(cari(7).matches("\"range\"").count(), 3, "documentHighlight sama dengan references:\n{}", cari(7));
+}
+
+/// Berkas yang terurai bersih diperiksa seperti `jrgc --periksa` (#1197): dulu LSP cuma melaporkan galat urai, jadi
+/// salah ketik nama dan jumlah argumen baru terlihat saat program dijalankan.
+#[test]
+fn diagnostik_ikut_pemeriksaan_periksa() {
+    if !jrgm().exists() { return; }
+    let src = "package main\nfn luas(a, b) { return a * b }\npub fn main() {\n    wok(luass(2, 3))\n    wok(luas(1))\n}\n";
+    let mut m = init();
+    m.push(buka("file:///tmp/periksa_lsp.jrg", src));
+    let jawab = sesi(&m);
+    let d = jawab.iter().find(|j| j.contains("publishDiagnostics")).expect("tidak ada diagnostik");
+    assert!(d.contains("`luass`"), "salah ketik nama tidak dilaporkan:\n{}", d);
+    assert_eq!(d.matches("\"severity\"").count(), 2, "dua galat (nama, jumlah argumen):\n{}", d);
+    assert_eq!(angka(d, "line"), Some(3), "galat pertama di baris `luass`:\n{}", d);
+}

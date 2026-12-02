@@ -15,7 +15,7 @@ use crate::vm::vm::Vm;
 /// dan tanpa posisinya pembacanya harus menebak yang mana.
 fn arr_ke(v: Option<&VmValue>, f: &str, ke: usize) -> Result<Vec<VmValue>, String> {
     match v {
-        Some(VmValue::Array(a)) => Ok(a.lock().unwrap_or_else(|p| p.into_inner()).clone()),
+        Some(VmValue::Array(a)) => Ok(a.lock().unwrap_or_else(|p| p.into_inner()).to_vec()),
         Some(o) => Err(crate::interpreter::pesan_arg_harus_array(f, ke, &o.type_name_penuh())),
         None => Err(format!("{}: kurang argumen", f)),
     }
@@ -78,28 +78,25 @@ pub fn cmp_vm(a: &VmValue, b: &VmValue) -> Option<std::cmp::Ordering> {
         // Angka campur int/float dibandingkan sebagai angka; NaN tidak punya
         // urutan terhadap apa pun — bukan "sama", dan bukan "terbesar".
         (VmValue::Int(_) | VmValue::Float(_), VmValue::Int(_) | VmValue::Float(_)) => {
-            let f = |v: &VmValue| match v {
-                VmValue::Int(n) => *n as f64,
-                VmValue::Float(x) => *x,
-                _ => f64::NAN,
-            };
-            f(a).partial_cmp(&f(b))
-        }
-        (VmValue::Array(x), VmValue::Array(y)) => {
-            // Penyimpanan yang sama: `Equal` tanpa mengunci. Mengunci Mutex yang
-            // sama dua kali menggantung selamanya.
-            if std::sync::Arc::ptr_eq(x, y) {
-                // Dikunci sekali lalu dibandingkan dengan dirinya: array ber-NaN tidak
-                // "sama" dengan dirinya sendiri, siapa pun pemilik penyimpanannya.
-                let g = x.lock().unwrap_or_else(|p| p.into_inner());
-                return urut_leksikografis(&g, &g);
+            match (a, b) {
+                (VmValue::Int(x), VmValue::Float(y)) => crate::interpreter::banding_bulat_pecahan(*x, *y),
+                (VmValue::Float(x), VmValue::Int(y)) => crate::interpreter::banding_bulat_pecahan(*y, *x).map(|o| o.reverse()),
+                (VmValue::Float(x), VmValue::Float(y)) => x.partial_cmp(y),
+                _ => None,
             }
-            let (xa, ya) = (x.lock().unwrap_or_else(|p| p.into_inner()),
-                            y.lock().unwrap_or_else(|p| p.into_inner()));
-            urut_leksikografis(&xa, &ya)
         }
+        // Penyimpanan yang sama tetap dibandingkan isinya: array ber-NaN tidak "sama" dengan dirinya sendiri.
+        // Kunci lewat `dengan_dua` (AGI-20261119-35).
+        (VmValue::Array(x), VmValue::Array(y)) =>
+            crate::vm::value::dengan_dua(x, y, crate::vm::value::larik_skalar, |xa, ya| urut_leksikografis(xa, ya)),
         (VmValue::Tuple(x), VmValue::Tuple(y)) => urut_leksikografis(
             &crate::vm::value::isi_tuple(x), &crate::vm::value::isi_tuple(y)),
+        // `Option`: `None` < `Some`, lalu isinya — sama dengan `cmp_values` (keputusan pemilik 2026-12-02).
+        (VmValue::Map(_), VmValue::Map(_)) => match (crate::vm::value::opsi(a), crate::vm::value::opsi(b)) {
+            (Some(Some(x)), Some(Some(y))) => cmp_vm(x, y),
+            (Some(x), Some(y)) => Some(x.is_some().cmp(&y.is_some())),
+            _ => None,
+        },
         _ => None,
     }
 }
@@ -221,7 +218,7 @@ fn daftar_arr(vm: &mut Vm) {
         if kosong {
             return Ok(VmValue::Array(kanan));
         }
-        let mut v = kiri.lock().unwrap().clone();
+        let mut v = kiri.lock().unwrap().to_vec();
         let tambahan = kanan.lock().unwrap().clone();
         v.extend(tambahan);
         Ok(VmValue::array(v))
@@ -578,11 +575,11 @@ fn daftar_str(vm: &mut Vm) {
     // galatnya) lewat jembatan.
     use crate::interpreter::builtin::str_ops::inti;
     vm.def("str::upper", |a| match a {
-        [VmValue::Str(s)] => Ok(VmValue::str(inti::upper(s))),
+        [VmValue::Str(s)] => VmValue::str_tulis::<String>(|o| { inti::upper_ke(s, o); Ok(()) }),
         _ => lewat(a, |v| Interpreter::dispatch_str_inner(&NativeFnKind::StrUpper, v)),
     });
     vm.def("str::lower", |a| match a {
-        [VmValue::Str(s)] => Ok(VmValue::str(inti::lower(s))),
+        [VmValue::Str(s)] => VmValue::str_tulis::<String>(|o| { inti::lower_ke(s, o); Ok(()) }),
         _ => lewat(a, |v| Interpreter::dispatch_str_inner(&NativeFnKind::StrLower, v)),
     });
     vm.def("str::trim", |a| match a {
@@ -590,7 +587,7 @@ fn daftar_str(vm: &mut Vm) {
         _ => lewat(a, |v| Interpreter::dispatch_str_inner(&NativeFnKind::StrTrim, v)),
     });
     vm.def("str::reverse", |a| match a {
-        [VmValue::Str(s)] => Ok(VmValue::str(inti::reverse(s))),
+        [VmValue::Str(s)] => VmValue::str_tulis::<String>(|o| { inti::reverse_ke(s, o); Ok(()) }),
         _ => lewat(a, |v| Interpreter::dispatch_str_inner(&NativeFnKind::StrReverse, v)),
     });
     vm.def("str::contains", |a| match a {
@@ -606,7 +603,7 @@ fn daftar_str(vm: &mut Vm) {
         _ => lewat(a, |v| Interpreter::dispatch_str_inner(&NativeFnKind::StrEndsWith, v)),
     });
     vm.def("str::replace", |a| match a {
-        [VmValue::Str(s), VmValue::Str(d), VmValue::Str(k)] => Ok(VmValue::str(inti::replace(s, d, k)?)),
+        [VmValue::Str(s), VmValue::Str(d), VmValue::Str(k)] => VmValue::str_tulis(|o| inti::replace_ke(s, d, k, o)),
         _ => lewat(a, |v| Interpreter::dispatch_str_inner(&NativeFnKind::StrReplace, v)),
     });
     vm.def("str::split", |a| lewat(a, |v| Interpreter::dispatch_str_inner(

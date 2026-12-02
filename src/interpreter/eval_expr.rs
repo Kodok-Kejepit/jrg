@@ -91,6 +91,27 @@ impl Interpreter {
 
         if let Some(sp) = spread {
             let sv = self.eval_expr(sp, env)?;
+            // Sebar MEMBACA tiap field basis yang tidak ditimpa literalnya, jadi aturan bacanya sama dengan `v.f`
+            // (dict: AGI-20261119-37; struct lain: AGI-20261201-20) — kecuali sasarannya memegang deklarasi privat
+            // yang sama (tipe sama atau turunannya), karena di sana field itu tetap privat.
+            if let Value::Struct { name, fields: sf } = &sv {
+                if tname == crate::interpreter::builtin::dict::DICT_TYPE_NAME
+                    && crate::interpreter::galat_index::HANDLE_PUSTAKA.contains(&name.as_str())
+                    && !self.struct_defs.contains_key(name) {
+                    return runtime_err!("{}", crate::interpreter::galat_index::sebar_pegangan(name));
+                }
+                let mut kunci: Vec<&String> = sf.keys().filter(|k| !fields.iter().any(|fi| &fi.name == *k)).collect();
+                kunci.sort();
+                let ruang = self.ruang_kini.clone();
+                for k in kunci {
+                    let asal = self.deklarasi_field(name, k).flatten();
+                    if asal.map_or(true, |(_, privat)| !privat) { continue; }
+                    let sasaran = if self.varian_struct_field.contains_key(&kunci_varian) { None }
+                                  else { self.deklarasi_field(&tname, k).flatten() };
+                    if sasaran.is_some() && sasaran == asal { continue; }
+                    self.check_field_access_as(&sv, k, ruang.as_deref().map(|s| s.as_str()))?;
+                }
+            }
             let sf = match sv {
                 Value::Struct { fields: sf, .. } => sf,
                 Value::Enum { payload: Some(p), .. } if matches!(*p, Value::Struct { .. }) => {
@@ -429,6 +450,12 @@ impl Interpreter {
                     };
                     if lain { return runtime_err!("{}", crate::interpreter::pesan_sebar_keluarga(type_name)); }
                 }
+                // `?` cuma untuk `Option`/`Result`: enum program bervarian `Ok`/`Err` ditolak, seperti `--vm` (AGI-20261120-09).
+                if let Value::Enum { type_name, .. } = &v {
+                    if !matches!(type_name.as_str(), "Option" | "Result") {
+                        return runtime_err!("{}", crate::interpreter::pesan_sebar_bukan_hasil(type_name));
+                    }
+                }
                 match &v {
                     Value::Enum { variant, payload, .. } if variant == "Ok" || variant == "Some" => {
                         Ok(payload.as_deref().cloned().unwrap_or(Value::Unit))
@@ -535,8 +562,11 @@ impl Interpreter {
             Expr::MakeChan { cap, .. } => {
                 let capacity = match cap {
                     Some(e) => {
+                        // Aturan `Chan::new` (AGI-20261119-53): dulu kalimatnya menyebut "index".
                         let cv = self.eval_expr(e, env)?;
-                        self.to_usize(&cv)?
+                        crate::interpreter::kapasitas_chan(
+                            if let Value::Int(n) = &cv { Some(*n) } else { None }, &cv.type_name(), false)
+                            .map_err(|e| Signal::RuntimeError(RuntimeError::new(e)))?
                     }
                     None => 0,
                 };
@@ -665,6 +695,15 @@ pub fn nilai_ke_usize(v: &Value) -> Result<usize, Signal> {
     }
 }
 
+/// Sebuah JUMLAH atau UKURAN (`take`, `skip`, `chunks`, ..): negatifnya disebut sebagai jumlah, bukan index —
+/// "index tidak boleh negatif" dulu mengirim pembaca mencari indexing yang tidak ada (AGI-20261124-01).
+pub fn jumlah_untuk(nama: &str, apa: &str, v: &Value) -> Result<usize, Signal> {
+    match v {
+        Value::Int(n) if *n < 0 => runtime_err!("{}", crate::interpreter::pesan_ukuran_tak_masuk_akal(nama, apa, *n)),
+        _ => cacah_untuk(nama, v),
+    }
+}
+
 /// Seperti [`nilai_ke_usize`], tapi kalimat tipe-salahnya menyebut FUNGSINYA —
 /// kalimat yang sama dengan `bil()` di VM. Negatif tetap kalimat indeks acuan.
 pub fn cacah_untuk(nama: &str, v: &Value) -> Result<usize, Signal> {
@@ -765,12 +804,12 @@ impl Interpreter {
                         "arr", method, args.len()));
                 }
                 let nama = if method == "drop" { "arr::drop" } else { "arr::skip" };
-                let n = args.first().map(|v| cacah_untuk(nama, v)).transpose()?.unwrap_or(0);
+                let n = args.first().map(|v| jumlah_untuk(nama, "jumlah", v)).transpose()?.unwrap_or(0);
                 Ok(Value::Array(a.iter().skip(n).cloned().collect()))
             }
             "rotate_left" | "rotate_right" => {
                 let nama = if method == "rotate_left" { "arr::rotate_left" } else { "arr::rotate_right" };
-                let n = args.first().map(|v| cacah_untuk(nama, v)).transpose()?.unwrap_or(1);
+                let n = args.first().map(|v| jumlah_untuk(nama, "jumlah", v)).transpose()?.unwrap_or(1);
                 let mut r: Vec<Value> = a.to_vec();
                 if !r.is_empty() {
                     let n = n % r.len();

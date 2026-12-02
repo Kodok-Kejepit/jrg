@@ -165,6 +165,11 @@ impl Codegen {
                 _ => None,
             };
             let v = self.codegen_expr(e, harap.as_ref())?;
+            // Nilai bertag dibuka sebagai array bertag (yang bukan array gagal saat jalan), seperti `arg_koleksi` —
+            // dulu ditolak menyebut penanda internal `<any: ..>` (AGI-20261120-23).
+            let v = if v.ty == JrgType::Any {
+                match self.buka_terperiksa(&v, &JrgType::Slice(Box::new(JrgType::Any))) { Some(b) => b, None => v }
+            } else { v };
             if !matches!(v.ty, JrgType::Array(_, _) | JrgType::Slice(_)) {
                 return Err(super::galat::tandai(span,
                     crate::interpreter::pesan_sebar_bukan_array(&v.ty.nama_typeof())));
@@ -180,6 +185,32 @@ impl Codegen {
     fn arr_lipat(&mut self, args: &[Expr], span: Span, kali: bool) -> Result<Val, String> {
         let nama = if kali { "product" } else { "sum" };
         let (koleksi, elem) = self.arg_koleksi(&args[0], nama, span)?;
+        // Larik campur (`[1, 2.5, 3]`): dilipat lewat aritmetika bertag, tiap elemennya harus angka (AGI-20261120-23).
+        if elem == JrgType::Any {
+            let (ptr, len) = self.bagian_koleksi_pub(&koleksi, &elem);
+            let awal = Val { text: if kali { "1" } else { "0" }.into(), ty: JrgType::I64 };
+            let awal = self.kotak_any(&awal, span)?;
+            let akum = self.alloca_typed("suma.", &JrgType::Any);
+            self.emit(format!("store %JrgAny {}, ptr {}", awal.text, akum));
+            let pesan = crate::interpreter::pesan_elemen_bukan_angka(&format!("arr::{}", nama), "\u{1}");
+            self.loop_koleksi(&ptr, &len, &elem, |cg, nilai| {
+                let t = cg.tag_any(&nilai);
+                let (b, c, d) = (cg.fresh("suma."), cg.fresh("suma."), cg.fresh("suma."));
+                cg.emit(format!("{} = icmp ne i32 {}, {}", b, t.text, super::codegen_any::TAG_INT));
+                cg.emit(format!("{} = icmp ne i32 {}, {}", c, t.text, super::codegen_any::TAG_FLOAT));
+                cg.emit(format!("{} = and i1 {}, {}", d, b, c));
+                let kotak = nilai.clone();
+                let pola = pesan.clone();
+                cg.gagal_bila(&d, |cg| cg.panik_tipe_any(&kotak, |t| pola.replace('\u{1}', t)));
+                let lama = cg.load_place(&akum, &JrgType::Any);
+                let op = if kali { BinaryOp::Mul } else { BinaryOp::Add };
+                let baru = cg.gabung_nilai(&op, lama, nilai, span)?;
+                let baru = cg.kotak_any(&baru, span)?;
+                cg.emit(format!("store %JrgAny {}, ptr {}", baru.text, akum));
+                Ok(())
+            })?;
+            return Ok(self.load_place(&akum, &JrgType::Any));
+        }
         if !elem.is_numeric() {
             return Err(super::galat::tandai(span, format!(
                 "`arr::{}` butuh elemen berupa angka, bukan `{}`", nama, elem.display_name())));
@@ -240,7 +271,7 @@ impl Codegen {
             if !v.ty.is_int() {
                 return Err(super::galat::tandai(span, crate::interpreter::pesan_bukan_bulat("arr::swap", &v.ty.display_name(), None)));
             }
-            ix.push(self.coerce_longgar(&v, &JrgType::I64));
+            ix.push(self.jenuh_i64(&v));
         }
         let (ptr, len) = self.bagian_koleksi_pub(&koleksi, &elem);
         // Kalimatnya dari definisi acuan; angka penanda diganti bita 1 (indeks) dan 2 (panjang).
@@ -264,7 +295,7 @@ impl Codegen {
         if !n.ty.is_int() {
             return Err(super::galat::tandai(span, crate::interpreter::pesan_bukan_bulat(&nama, &n.ty.display_name(), None)));
         }
-        let n = self.coerce_longgar(&n, &JrgType::I64);
+        let n = self.jenuh_i64(&n);
         self.tolak_negatif(&nama, "jumlah", &n);
         let (ptr, len) = self.bagian_koleksi_pub(&koleksi, &elem);
         let lebih = self.fresh("amb.");
@@ -316,7 +347,9 @@ impl Codegen {
         self.emit(format!("store i64 0, ptr {}", idx));
         let kty = ke.llvm_ty();
         self.loop_koleksi(&ptr, &len, elem, |cg, nilai| {
-            let k = cg.coerce(&nilai, ke);
+            let k = if nilai.ty == JrgType::Any && *ke != JrgType::Any {
+                cg.buka_any(&nilai, ke, crate::lexer::Span { lo: crate::lexer::BytePos(0), hi: crate::lexer::BytePos(0), file_id: 0 })?
+            } else { cg.coerce(&nilai, ke) };
             if k.ty != *ke { return Err("elemen tidak bisa diubah".to_string()); }
             let i = cg.fresh("ktv.");
             cg.emit(format!("{} = load i64, ptr {}", i, idx));
@@ -409,11 +442,15 @@ impl Codegen {
         let (koleksi, elem) = self.arg_koleksi(&args[0], "sort", span)?;
         if elem == JrgType::Any { return Ok(self.urut_slice_any(&koleksi)); }
         let (fungsi, tipe_ptr) = match &elem {
+            // `u64` diurutkan tak bertanda: `u64::MAX` dulu jadi -1 dan naik ke depan (AGI-20261120-02).
+            t if t.is_int() && t.int_bits() == Some(64) && !t.is_signed_int() => ("jrg_sort_u64", "i64"),
             t if t.is_int() && t.int_bits() == Some(64) => ("jrg_sort_i64", "i64"),
             JrgType::F64 => ("jrg_sort_f64", "double"),
             JrgType::Str => ("jrg_sort_str", "i8"),
             // Elemen gabungan (array, tuple): diurutkan stabil lewat pembanding yang dibangkitkan.
             JrgType::Array(..) | JrgType::Slice(_) | JrgType::Tuple(_) => return self.urut_dgn_pembanding(&koleksi, &elem),
+            // `Option` berurutan sejak keputusan pemilik 2026-12-02: lewat pembanding yang sama.
+            JrgType::Enum(en) if self.option_args.contains_key(en) => return self.urut_dgn_pembanding(&koleksi, &elem),
             other => return Err(super::galat::tandai(span, format!(
                 "`arr::sort` belum bisa mengurutkan elemen bertipe `{}`\n\
                  bantuan: yang didukung `int`, `float`, dan `string`\n\
@@ -623,6 +660,11 @@ impl Codegen {
             } else {
                 JrgType::Enum(self.instantiate_option(elem))
             };
+            // Cadangan `get_or` dievaluasi SEBELUM cabang, seperti argumen lain di acuan (AGI-20261120-02).
+            let cadangan = if metode == "get_or" {
+                let d = self.codegen_expr(&args[1], Some(elem))?;
+                Some(self.coerce(&d, elem))
+            } else { None };
             let slot = self.alloca_typed("okslot.", &hasil_ty);
             let l_ada = self.fresh_label("ok.ada.");
             let l_tidak = self.fresh_label("ok.tidak.");
@@ -648,9 +690,8 @@ impl Codegen {
             self.terminate(format!("br label %{}", l_end));
 
             self.start_block(l_tidak);
-            let kosong = if metode == "get_or" {
-                let d = self.codegen_expr(&args[1], Some(elem))?;
-                self.coerce(&d, elem)
+            let kosong = if let Some(d) = cadangan {
+                d
             } else {
                 let en = self.instantiate_option(elem);
                 self.build_enum_unit_variant(&en, "None")?

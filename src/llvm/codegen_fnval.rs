@@ -146,7 +146,14 @@ impl Codegen {
         use crate::parser::{BorrowKind, FnParam, Pattern};
         use crate::interpreter::arity;
         if !crate::vm::ada_builtin(nama) { return None; }
-        let (min, maks) = (arity::minimal(nama).unwrap_or(0), arity::maks(nama));
+        // Builtin stdlib VM yang dicapai lewat jembatan (`dok::num_*`) tidak ada di tabel `MAKS`: batasnya di indeks VM.
+        let info = crate::vm::info_native::info_nama(nama);
+        let min = arity::minimal(nama).or_else(|| info.and_then(|i| i.min)).unwrap_or(0);
+        // Tanpa batas atas tercatat: jumlah parameter tanda tangan `--doc`, kalau tanpa parameter opsional/pengumpul.
+        let dari_tanda = arity::tanda_tangan(nama).and_then(|t| t.split_once('(')?.1.split_once(')').map(|(isi, _)| isi))
+            .filter(|isi| !isi.contains("...") && !isi.contains('=') && !isi.contains('[') && !isi.contains('?'))
+            .map(|isi| if isi.trim().is_empty() { 0 } else { isi.split(',').count() }).filter(|n| *n >= min);
+        let maks = arity::maks(nama).or_else(|| info.and_then(|i| i.maks)).or(dari_tanda);
         let n = match paksa {
             Some(k) if k >= min && maks.map_or(true, |m| k <= m) => k,
             _ => { let n = maks?; if n == 0 || min != n { return None; } n }
@@ -175,7 +182,12 @@ impl Codegen {
     }
 
     pub(crate) fn nilai_bawaan(&mut self, nama: &str, harap: Option<&JrgType>, span: Span) -> Option<Result<Val, String>> {
-        let closure = self.closure_bawaan(nama, span, None)?;
+        // Aritas tidak tetap (`wok`, `eprint`): aritas tempat tujuannya, atau satu argumen (`let f = wok; f(x)`,
+        // `arr::each(xs, wok)`); panggilan dengan jumlah lain ditolak seperti nilai fungsi beraritas tetap.
+        let closure = self.closure_bawaan(nama, span, None).or_else(|| {
+            let k = match harap { Some(JrgType::Fn(ps, _)) => ps.len(), _ => 1 };
+            self.closure_bawaan(nama, span, Some(k))
+        })?;
         // Harapan yang hasilnya lain dari tanda tangan bawaannya (`[len, typeof]`: elemen kedua diharap
         // `fn(..) -> int`) tidak dipakai. Dulu badan closure dipaksa ke hasil itu dan galatnya lahir tanpa situs
         // ("string sebagai int"); sekarang tipe aslinya ditolak di situs pemakai seperti fungsi milik program.
@@ -407,6 +419,9 @@ impl Codegen {
         let mut pakai = vec![format!("ptr {}", env)];
         for (a, t) in args.iter().zip(params.iter()) {
             let v = self.coerce(a, t);
+            // Parameter callee pengikatan baru: elemen yang diserahkan HOF disalin, seperti `panggil_nilai_fungsi` —
+            // dulu `rows.each(|mut r| { r[0] = 9 })` menulis ke larik `let` pemanggil (AGI-20261120-02).
+            let v = if Self::punya_penunjuk(&v.ty) || self.isi_dalam_perlu_salin(&v.ty) { self.salin_dalam(&v) } else { v };
             pakai.push(format!("{} {}", t.llvm_ty(), v.text));
         }
         if *ret == JrgType::Unit || *ret == JrgType::Never {

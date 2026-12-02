@@ -280,6 +280,15 @@ impl Pemeriksa {
                     let (TraitItem::Method(m) | TraitItem::DefaultMethod(m)) = x;
                     self.fungsi(m);
                 },
+                // Nilai bawaan field juga ekspresi yang dijalankan (AGI-20261201-21).
+                Item::Struct(st) => for f in &st.fields {
+                    if let Some(d) = &f.default { self.masuk(); self.ekspr(d); self.keluar() }
+                },
+                Item::Enum(en) => for v in &en.variants {
+                    if let crate::parser::EnumVariantKind::Struct(fs) = &v.kind {
+                        for f in fs { if let Some(d) = &f.default { self.masuk(); self.ekspr(d); self.keluar() } }
+                    }
+                },
                 _ => {}
             }
         }
@@ -358,7 +367,10 @@ impl Pemeriksa {
                 self.keluar();
             }
             Stmt::Defer(d) => self.ekspr(&d.expr),
-            Stmt::Select(sel) => for c in &sel.cases { self.pilih(c) },
+            Stmt::Select(sel) => {
+                for c in &sel.cases { self.pilih(c) }
+                if let Some(d) = &sel.default { self.blok(d) }
+            }
             Stmt::Fn(f) => self.fungsi(f),
             Stmt::Break(_) | Stmt::Continue(_) | Stmt::Error(_) => {}
         }
@@ -612,7 +624,7 @@ impl Pemeriksa {
                 if let Some(l) = lo { self.ekspr(l) }
                 if let Some(h) = hi { self.ekspr(h) }
             }
-            Expr::MakeChan { .. } => {}
+            Expr::MakeChan { cap, .. } => if let Some(c) = cap { self.ekspr(c) },
             Expr::Send { chan, val, .. } => { self.ekspr(chan); self.ekspr(val) }
             Expr::Recv { chan, .. } => self.ekspr(chan),
             Expr::Template { parts, .. } => for p in parts {

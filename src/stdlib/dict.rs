@@ -74,7 +74,7 @@ pub fn register(vm: &mut Vm) {
         let mut m = crate::vm::value::Peta::isi_untuk(&crate::vm::value::Label::Dict, daftar.len());
         for (i, pasangan) in daftar.iter().enumerate() {
             let bagian: Vec<VmValue> = match pasangan {
-                VmValue::Array(p) => p.lock().unwrap_or_else(|q| q.into_inner()).clone(),
+                VmValue::Array(p) => p.lock().unwrap_or_else(|q| q.into_inner()).to_vec(),
                 VmValue::Tuple(t) => crate::vm::value::isi_tuple(t),
                 lain => return Err(pesan_bukan_pasangan("dict::from_pairs", i, &lain.type_name_penuh())),
             };

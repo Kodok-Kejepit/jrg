@@ -49,6 +49,8 @@ struct Pembangun<'a> {
     /// Callee yang boleh disisipkan (`Sisip`), blok dan stack tempat pemanggil melanjutkan sesudah callee yang
     /// disisipkan, panjang stack terbesar callee yang disisipkan (digeser), dan geser nomor rantai `match`-nya.
     sisip: &'a Sisip,
+    /// Callee bulat (`Rencana::callee`, `Inst::Panggil`) yang boleh disisipkan, menurut nomor callee-nya.
+    sisip_bulat: &'a Sisip,
     lanjutan: Option<(Blok, Vec<Option<Nilai>>)>,
     maks_sisip: usize,
     rantai_sisip: usize,
@@ -73,32 +75,50 @@ struct Pembangun<'a> {
     ulang: Option<usize>,
     lipat: std::collections::HashSet<usize>,
     tabel: &'static crate::jit::lambat::TabelVarian,
+    /// Petunjuk bayangan struct per kepala loop (`bayang::Hint`): yang dipakai percobaan ini, dan yang baru ditemukan.
+    hint: std::collections::HashMap<usize, Vec<bayang::Hint>>,
+    hint_baru: std::collections::HashMap<usize, Vec<bayang::Hint>>,
+    /// `mulai_bayang` menemukan tepi yang tidak sepakat soal struct berbayangan: bangun ulang dengan petunjuknya.
+    minta_ulang: bool,
 }
 
 /// JIR titik masuk `r` fungsi `f`; `acak` = deopt acak di tiap instruksi (`JRG_JIT_STRES=deopt-acak`).
+/// Blok callee yang pulang dengan bulat 128 bit: instruksi terakhirnya `TulisLebar` ke posisi `KembaliNilai`-nya.
+fn lebar_kembali(b: &DataBlok) -> Option<Nilai> {
+    match (b.inst.last(), &b.akhir) {
+        (Some(Inst::TulisLebar { pos, nilai }), Some(Akhir::KembaliNilai { pos: p, bayang: None })) if pos == p => Some(*nilai),
+        _ => None,
+    }
+}
+
 /// JIR callee panggilan langsung yang boleh disisipkan, sejajar `Rencana::langsung`: fungsinya dan `fid`-nya.
 pub type Sisip = [Option<(std::sync::Arc<Fungsi>, u32)>];
 
-pub fn bangun(f: &VmFunction, r: &Rencana, acak: bool, sisip: &Sisip) -> Result<Fungsi, String> {
+pub fn bangun(f: &VmFunction, r: &Rencana, acak: bool, sisip: &Sisip, sisip_bulat: &Sisip) -> Result<Fungsi, String> {
     periksa_cakupan(f, r)?;
     let mut larang = std::collections::HashSet::new();
+    let mut hint = std::collections::HashMap::new();
+    let mut percobaan = 0;
     loop {
-        match bangun_sekali(f, r, acak, sisip, &larang) {
+        match bangun_sekali(f, r, acak, sisip, sisip_bulat, &larang, &mut hint) {
             Ok(j) => return Ok(j),
-            Err((e, Some(ip))) if larang.insert(ip) => { let _ = e; }
-            Err((e, _)) => return Err(e),
+            // Petunjuk baru: coba lagi dengannya (tepi masuk membuka struct VM jadi bayangan). Berbatas: tiap percobaan
+            // membangun ulang seluruh unit, dan petunjuk yang tak kunjung menyelesaikan masalahnya tidak boleh berputar.
+            Err((_, Some(_), true)) if percobaan < 6 => percobaan += 1,
+            Err((e, Some(ip), false)) if larang.insert(ip) => { let _ = e; }
+            Err((e, _, _)) => return Err(e),
         }
     }
 }
 
 /// Satu percobaan; galat membawa pemimpin yang bayangannya harus dilarang lalu dicoba lagi.
-fn bangun_sekali(f: &VmFunction, r: &Rencana, acak: bool, sisip: &Sisip, larang: &std::collections::HashSet<usize>)
-    -> Result<Fungsi, (String, Option<usize>)> {
+fn bangun_sekali(f: &VmFunction, r: &Rencana, acak: bool, sisip: &Sisip, sisip_bulat: &Sisip, larang: &std::collections::HashSet<usize>,
+    hint: &mut std::collections::HashMap<usize, Vec<bayang::Hint>>) -> Result<Fungsi, (String, Option<usize>, bool)> {
     let kode = &f.chunk.code;
     let aktif = std::env::var("JRG_JIT_BAYANG").map_or(true, |v| v != "mati")
         && !kode.iter().any(|i| i.op == OpCode::MakeClosure);
     let mut p = Pembangun {
-        f, r, acak, sisip, lanjutan: None, maks_sisip: 0, rantai_sisip: 0,
+        f, r, acak, sisip, sisip_bulat, lanjutan: None, maks_sisip: 0, rantai_sisip: 0,
         j: Fungsi { blok: Vec::new(), masuk: Blok(0), tipe: Vec::new(), posisi_masuk: Vec::new(), maks: 1, rumus: r.ubah.clone() },
         blok_ip: vec![None; kode.len()],
         rantai: Default::default(),
@@ -109,9 +129,15 @@ fn bangun_sekali(f: &VmFunction, r: &Rencana, acak: bool, sisip: &Sisip, larang:
         sisi: Default::default(), masuk_bayang: Default::default(), larang: larang.clone(), ulang: None,
         lipat: Default::default(),
         tabel: Box::leak(Box::new(crate::jit::lambat::TabelVarian(Default::default()))),
+        hint: hint.clone(), hint_baru: Default::default(), minta_ulang: false,
     };
     let hasil = p.jalankan();
-    hasil.map_err(|e| (e, p.ulang))
+    let mut tumbuh = false;
+    for (k, v) in std::mem::take(&mut p.hint_baru) {
+        let d = hint.entry(k).or_default();
+        for h in v { if !d.iter().any(|x| bayang::hint_sama(x, &h)) { d.push(h); tumbuh = true; } }
+    }
+    hasil.map_err(|e| (e, p.ulang, tumbuh))
 }
 
 impl Pembangun<'_> {
@@ -142,12 +168,27 @@ impl Pembangun<'_> {
             }
         }
         let ke = p.blok_ip[r.masuk].ok_or("titik masuk bukan pemimpin")?;
-        let args = p.args_ke(Blok(0), r.masuk, &p.isi_masuk(&params)?)?;
+        let isi_m = p.isi_masuk(&params)?;
+        p.buka_untuk_tepi(Blok(0), r.masuk, &isi_m);
+        let args = p.args_ke(Blok(0), r.masuk, &isi_m)?;
         p.j.blok[0].akhir = Some(Akhir::Lompat { ke, args });
-        p.tepi_bayang(Blok(0), ke, r.masuk, 0)?;
+        let panjang = p.keadaan(r.masuk).len();
+        p.tepi_bayang(Blok(0), ke, r.masuk, panjang)?;
         p.badan()?;
         p.j.maks = r.keadaan.iter().flatten().map(|s| s.len()).max().unwrap_or(1).max(1).max(p.maks_sisip);
         super::periksa::periksa(&p.j)?;
+        // Cabang murni jadi `Pilih`; hasil yang ditolak pemeriksa dibuang (lintasannya cuma optimasi), dan tesnya
+        // membandingkan jumlah unit JIR dengan `JRG_JIT_PILIH=mati`.
+        if std::env::var("JRG_JIT_PILIH").map_or(true, |v| v != "mati") {
+            let mut x = p.j.clone();
+            super::pilih::jalankan(&mut x);
+            match super::periksa::periksa(&x) {
+                Ok(()) => p.j = x,
+                // Mode stres (tes) melaporkannya: unit yang jatuh ke JIR lama tidak terlihat dari keluarannya.
+                Err(e) if std::env::var("JRG_JIT_AMBANG").is_ok_and(|v| v == "0") => panic!("bug di jrgc: lintasan pilih: {e}"),
+                Err(_) => {}
+            }
+        }
             let kosong = Fungsi { blok: Vec::new(), masuk: Blok(0), tipe: Vec::new(), posisi_masuk: Vec::new(), maks: 1, rumus: Vec::new() };
         Ok(std::mem::replace(&mut p.j, kosong))
     }
@@ -162,6 +203,7 @@ fn posisi_pb(pb: Pb) -> &'static [usize] {
         Pb::PayloadLokal | Pb::PayloadAngkaLokal => &[0, 1],
         Pb::MuatGlobal | Pb::SimpanGlobal => &[1],
         Pb::FieldLokal => &[0, 3],
+        Pb::BukaStruktur => &[0],
     }
 }
 
@@ -262,6 +304,7 @@ impl Pembangun<'_> {
                 let params = self.j.blok[b.0 as usize].params.clone();
                 kini = Some((b, self.isi_dari_params(ip, &params)?));
                 self.mulai_bayang(ip, b);
+                if self.minta_ulang { return Err(format!("tepi ke ip {ip} tidak sepakat soal struct berbayangan: bangun ulang dengan petunjuk")); }
                 self.kini_b = Some(b);
             }
             let Some((b, mut isi)) = kini.take() else { continue };
@@ -275,7 +318,16 @@ impl Pembangun<'_> {
                 self.beku = true;
                 match j {
                     Jenis::Salinan(l) if basi(self, l as usize) => {}
-                    Jenis::Salinan(l) => self.dorong(b, Inst::Muat { lokal: l as usize, ke: p, pindah: false }),
+                    Jenis::Salinan(l) => {
+                        // Argumen `Call` ke fungsi JRG (bawaan meminjam salinannya, `sumber_argumen`) yang satu-satunya
+                        // salinan atas lokal yang mati sesudahnya: dipindah, tanpa klon.
+                        let (ins, st) = (self.f.chunk.code[ip], self.keadaan(ip));
+                        let satu = st.iter().filter(|x| **x == Jenis::Salinan(l)).count() == 1;
+                        let fungsi = ins.op == OpCode::Call && st.len() > ins.arg as usize
+                            && matches!(st[st.len() - ins.arg as usize - 1], Jenis::Fungsi(_));
+                        let pindah = satu && fungsi && crate::jit::turun::mati_sesudah(self.f, self.r, ip, l as usize);
+                        self.dorong(b, Inst::Muat { lokal: l as usize, ke: p, pindah });
+                    }
                     _ if basi(self, p) => {}
                     j => {
                         let k = j.konstanta().ok_or("wujud bukan salinan atau konstanta")? as usize;
@@ -303,7 +355,7 @@ impl Pembangun<'_> {
                     // VM yang menjalankan cabangnya membaca stack-nya; hasil milik VM dibaca pemanggil.
                     match &akhir {
                         Akhir::CabangVm { .. } => self.wujudkan_semua(b),
-                        Akhir::KembaliNilai { pos } => self.wujudkan(b, *pos),
+                        Akhir::KembaliNilai { pos, .. } => self.wujudkan(b, *pos),
                         _ => {}
                     }
                     self.akhiri(b, akhir);
@@ -421,6 +473,16 @@ impl Pembangun<'_> {
                 let spek = self.r.spek[ip + 1];
                 // Cuma bulat/pecahan yang dijawab pembantu di register; jenis lain selalu ditaruh di puncak (kode 0).
                 let jk = match spek { Some(Jenis::Bulat) => 1, Some(Jenis::Pecahan) => 5, _ => 0 };
+                // Lokal berbayangan struct: field angkanya langsung dari bayangannya, struct-nya tidak disentuh.
+                if gf.op == OpCode::GetField && jk != 0 {
+                    let j = if jk == 5 { Jenis::Pecahan } else { Jenis::Bulat };
+                    let nama = self.f.chunk.names[gf.arg as usize].clone();
+                    if let Some(v) = self.bayang.get(&a).cloned().and_then(|x| self.field_bayang(&x, &nama, j)) {
+                        isi.push(Some(v));
+                        self.lewati = 1;
+                        return Ok(None);
+                    }
+                }
                 // Field angka yang sama dari lokal yang sama sudah dibaca di blok ini tanpa apa pun di antaranya.
                 let kunci = (b, a, Self::kunci_field(gf.arg as usize, gf.op == OpCode::GetFieldPrivat, jk));
                 if jk != 0 {
@@ -494,7 +556,7 @@ impl Pembangun<'_> {
                     if self.j.tipe(*v) != Tipe::L { return Err("KembaliNilai atas isi native 64 bit".into()); }
                     self.dorong(b, Inst::TulisLebar { pos: t - 1, nilai: *v });
                 }
-                return Ok(Some(Akhir::KembaliNilai { pos: t - 1 }));
+                return Ok(Some(Akhir::KembaliNilai { pos: t - 1, bayang: self.bayang_kembali(t - 1) }));
             }
             Cara::KembaliUnit => return Ok(Some(Akhir::KembaliUnit)),
             // `l.m(..)` berumus atas lokal `a`: satu instruksi, lanjut di `ip + lebar` (seperti penurun langsung).
@@ -508,6 +570,12 @@ impl Pembangun<'_> {
                     }
                     crate::jit::layak::Sumber::Konst(_) => Ok(None),
                 }).collect::<Result<Vec<_>, String>>()?;
+                // Penerima berbayangan struct: rumusnya dihitung dari isi bayangannya, struct VM-nya tidak disentuh.
+                if let Some(h) = self.lipat_rumus(b, a, rumus, &args, tulis) {
+                    if let Some(h) = h { isi.push(Some(h)); }
+                    let (ke, args) = self.tepi(b, ip, ip + lebar, isi)?;
+                    return Ok(Some(Akhir::Lompat { ke, args }));
+                }
                 let hasil = (!tulis).then(|| self.j.nilai_baru(Tipe::F));
                 let jaga = Jaga { keadaan: self.keadaan_di(ip, isi), spek: true, puncak_vm: false };
                 self.dorong(b, Inst::Rumus { rumus, lokal: a, args, tulis, hasil, jaga });
@@ -569,7 +637,8 @@ impl Pembangun<'_> {
                 let polos = if crate::jit::lambat::bawaan_polos(fungsi, a) { crate::jit::lambat::BAWAAN_POLOS } else { 0 };
                 let (isi_n, taruh_n) = self.tumpahan(&s, t - a..t, isi)?;
                 let jenis = self.jenis_ip(ip);
-                self.dorong(b, Inst::Bawaan { ip, jenis, t, argc: a as i64 | polos, fungsi, isi: isi_n, taruh: taruh_n });
+                let sumber = if polos != 0 && a <= 4 && isi_n.is_empty() && taruh_n.is_empty() { self.sumber_argumen(b, t, a) } else { Vec::new() };
+                self.dorong(b, Inst::Bawaan { ip, jenis, t, argc: a as i64 | polos, fungsi, isi: isi_n, taruh: taruh_n, sumber });
                 isi.truncate(t - a - 1);
                 isi.push(None);
                 self.buka_hasil(b, ip, isi)?;
@@ -579,7 +648,11 @@ impl Pembangun<'_> {
                 let banding = matches!(ins.op, OpCode::Eq | OpCode::Ne | OpCode::Lt | OpCode::Le | OpCode::Gt | OpCode::Ge);
                 let hasil = banding.then(|| self.j.nilai_baru(Tipe::I));
                 let jenis = self.jenis_ip(ip);
-                self.dorong(b, Inst::BinerVm { hasil, tambah: ins.op == OpCode::Add, ip, jenis, t, isi: isi_n, taruh: taruh_n });
+                let kanan = if ins.op == OpCode::Add && isi_n.is_empty() && taruh_n.is_empty() && s[t - 2] == Jenis::Nilai {
+                    self.kanan_teks(b, t - 1)
+                } else { None };
+                let kiri = if kanan.is_some() { self.kiri_teks(b, t - 2) } else { 0 };
+                self.dorong(b, Inst::BinerVm { hasil, tambah: ins.op == OpCode::Add, ip, jenis, t, isi: isi_n, taruh: taruh_n, kanan, kiri });
                 isi.truncate(t - 2);
                 isi.push(hasil);
             }
@@ -635,14 +708,30 @@ impl Pembangun<'_> {
                         _ => (None, Vec::new()),
                     };
                     if let Some(jumlah) = jumlah {
+                        // Payload di atas `MAKS_MUATAN` tanpa isi native: dibangun VM, tidak berbayangan.
+                        let muatan = if muatan.len() > super::MAKS_MUATAN { Vec::new() } else { muatan };
                         let apung = muatan.iter().enumerate().filter(|(_, m)| m.0 == Jenis::Pecahan).fold(0u64, |a, (k, _)| a | 1 << k);
                         let basi = self.bayang_aktif && muatan.len() == jumlah && self.tag_varian(nama, Some(jumlah), 0, apung).is_some();
                         varian = Some((nama, jumlah, muatan, basi, tuple.is_some() && jumlah > 1));
                     }
                 }
+                // Struct baru dari angka native semua: tidak dibangun (basi), field-nya dibaca dari bayangannya.
+                let mut struktur: Option<(&'static SitusBangun, Vec<(Jenis, Nilai)>)> = None;
+                if let SitusBangun::Struktur(_, bentuk) | SitusBangun::StrukturUlang(_, bentuk) = situs {
+                    if ins.op == OpCode::BuildStruct && self.bayang_aktif && (1..=super::MAKS_MUATAN).contains(&n) && bentuk.nama.len() == n {
+                        let muatan: Option<Vec<(Jenis, Nilai)>> = (0..n).map(|i| match (s[t - n + i], isi[t - n + i]) {
+                            (j @ (Jenis::Bulat | Jenis::Pecahan), Some(v)) => Some((j, v)),
+                            _ => None,
+                        }).collect();
+                        if let Some(m) = muatan {
+                            let apung = m.iter().enumerate().filter(|(_, x)| x.0 == Jenis::Pecahan).fold(0u64, |a, (k, _)| a | 1 << k);
+                            if self.tag_struktur(situs, n, apung).is_some() { struktur = Some((situs, m)); }
+                        }
+                    }
+                }
                 if let Some((_, _, _, true, buang_tuple)) = &varian {
                     if *buang_tuple { self.j.blok[b.0 as usize].inst.pop(); }
-                } else {
+                } else if struktur.is_none() {
                     let (isi_n, taruh_n) = self.tumpahan(&s, t - n..t, isi)?;
                     let jenis = self.jenis_ip(ip);
                     self.dorong(b, Inst::Bangun { situs: situs as *const _ as i64, jenis, t, n, isi: isi_n, taruh: taruh_n });
@@ -650,6 +739,7 @@ impl Pembangun<'_> {
                 if let Some((nama, jumlah, muatan, basi, _)) = varian {
                     self.lahir_varian(b, t - 1, nama, Some(jumlah), muatan, 0, basi);
                 }
+                if let Some((situs, muatan)) = struktur { self.lahir_struktur(b, t - n, situs, muatan); }
                 isi.truncate(t - n);
                 isi.push(None);
                 // Hasilnya tinggal di posisinya sebagai lokal (`let`), atau disimpan instruksi berikutnya.
@@ -822,8 +912,14 @@ impl Pembangun<'_> {
                 isi.swap(x, y);
             }
             Cara::Metode(n) => {
-                let jaga = Jaga { keadaan: self.keadaan_di(ip, isi), spek: true, puncak_vm: false };
-                self.dorong(b, Inst::CekMetode { pos: t - 1, label: &self.r.metode[n] as *const String as i64, jaga });
+                // Penerima struct berbayangan yang memang pemilik method ini: labelnya terbukti saat kompilasi.
+                let terbukti = self.bayang.get(&(t - 1)).is_some_and(|x| self.struktur_bernama(x, &self.r.metode[n]));
+                if terbukti {
+                    self.bayang.remove(&(t - 1));
+                } else {
+                    let jaga = Jaga { keadaan: self.keadaan_di(ip, isi), spek: true, puncak_vm: false };
+                    self.dorong(b, Inst::CekMetode { pos: t - 1, label: &self.r.metode[n] as *const String as i64, jaga });
+                }
                 isi[t - 1] = None;
             }
             Cara::IterAda => {
@@ -931,6 +1027,7 @@ impl Pembangun<'_> {
     /// jadi milik VM), tepinya lewat blok stub yang menulis isinya ke stack VM dulu (seperti `isi_tepi`).
     fn tepi(&mut self, asal_b: Blok, dari: usize, ke: usize, isi: &[Option<Nilai>]) -> Result<(Blok, Vec<Nilai>), String> {
         let sasaran = self.blok_ip[ke].ok_or_else(|| format!("tujuan ip {ke} bukan pemimpin"))?;
+        self.buka_untuk_tepi(asal_b, ke, isi);
         let tuju = self.keadaan(ke).clone();
         let asal = self.r.tepi.get(&(dari, ke)).cloned().unwrap_or_else(|| tuju.clone());
         let perlu: Vec<usize> = (0..tuju.len().min(asal.len())).filter(|&i| tuju[i].di_vm() && !asal[i].di_vm()).collect();
@@ -1007,7 +1104,18 @@ impl Pembangun<'_> {
             OpCode::IntImm => { let v = self.konst_i(b, ins.arg as i32 as i64); isi.push(Some(v)); }
             OpCode::Const if matches!(self.f.chunk.constants.get(a), Some(crate::vm::value::VmValue::NativeFn(_))) => isi.push(None),
             OpCode::LoadGlobal => isi.push(None),
-            OpCode::Call => return self.panggil(b, ip, isi, &s).map(|_| None),
+            OpCode::Call => {
+                // Callee bulat kecil yang JIR-nya ada: disisipkan, seperti callee `Langsung` (JIR-3a).
+                let t = isi.len();
+                if let Some(Jenis::Fungsi(c)) = t.checked_sub(a + 1).and_then(|p| s.get(p)).copied() {
+                    if let Some(Some((cj, fid))) = self.sisip_bulat.get(c).cloned().filter(|_| self.r.callee_asli().contains(&c)) {
+                        if self.bisa_sisip_dari(&cj, Some(Jenis::Bulat), ip, isi, &s) {
+                            return self.sisipkan_dari(b, ip, isi, &s, cj, fid, Some(Jenis::Bulat)).map(Some);
+                        }
+                    }
+                }
+                return self.panggil(b, ip, isi, &s).map(|_| None);
+            }
             OpCode::Const => {
                 let k = self.r.konstanta[ip].ok_or("konstanta di luar 64 bit")?;
                 let lanjut = self.keadaan(ip + 1);
@@ -1051,9 +1159,15 @@ impl Pembangun<'_> {
                     OpCode::Ge => Banding::Ge, OpCode::Eq => Banding::Eq, _ => Banding::Ne,
                 };
                 let (x, y) = (Self::ambil(isi, t - 2)?, Self::ambil(isi, t - 1)?);
+                let (fx, fy) = (self.j.tipe(x) == Tipe::F, self.j.tipe(y) == Tipe::F);
                 let h = if pecahan(1) || pecahan(2) {
-                    let (x, y) = (self.ke_f(b, x), self.ke_f(b, y));
-                    self.biner(b, Biner::FCmp(c), x, y, None)
+                    // Bulat lawan pecahan dibanding tepat, bukan lewat `KeF` yang membulatkan di atas 2^53.
+                    let balik = |c| match c { Banding::Lt => Banding::Gt, Banding::Le => Banding::Ge, Banding::Gt => Banding::Lt, Banding::Ge => Banding::Le, c => c };
+                    match (fx, fy) {
+                        (false, true) => self.biner(b, Biner::BFCmp(c), x, y, None),
+                        (true, false) => self.biner(b, Biner::BFCmp(balik(c)), y, x, None),
+                        _ => { let (x, y) = (self.ke_f(b, x), self.ke_f(b, y)); self.biner(b, Biner::FCmp(c), x, y, None) }
+                    }
                 } else { self.biner(b, Biner::ICmp(c), x, y, None) };
                 isi.truncate(t - 2);
                 isi.push(Some(h));
@@ -1264,6 +1378,11 @@ impl Pembangun<'_> {
     /// pemanggil, dan tiap argumen yang ia baca native ada isinya di pemanggil.
     fn bisa_sisip(&self, n: usize, ip: usize, isi: &[Option<Nilai>], s: &[Jenis]) -> bool {
         let Some(Some((c, _))) = self.sisip.get(n) else { return false };
+        self.bisa_sisip_dari(c, self.r.spek[ip], ip, isi, s)
+    }
+
+    /// `bisa_sisip` atas JIR callee `c` yang hasilnya diharapkan berjenis `spek` (`None` = milik VM).
+    fn bisa_sisip_dari(&self, c: &Fungsi, spek: Option<Jenis>, ip: usize, isi: &[Option<Nilai>], s: &[Jenis]) -> bool {
         let a = self.f.chunk.code[ip].arg as usize;
         let t = isi.len();
         if !matches!(s.get(t.wrapping_sub(a + 1)), Some(Jenis::Fungsi(_))) { return false; }
@@ -1281,9 +1400,12 @@ impl Pembangun<'_> {
         // Kembalian: semuanya angka native setipe spekulasi pemanggil, atau semuanya milik VM tanpa spekulasi.
         let kembali: Vec<&Akhir> = c.blok.iter().filter_map(|b| b.akhir.as_ref())
             .filter(|a| matches!(a, Akhir::Kembali { .. } | Akhir::KembaliNilai { .. } | Akhir::KembaliUnit)).collect();
-        let cocok = match self.r.spek[ip] {
+        let cocok = match spek {
             Some(Jenis::Bulat) => kembali.iter().all(|a| matches!(a, Akhir::Kembali { hasil: super::Hasil::Bulat, .. })),
             Some(Jenis::Pecahan) => kembali.iter().all(|a| matches!(a, Akhir::Kembali { hasil: super::Hasil::Pecahan, .. })),
+            // Bulat 128 bit: tiap kembalian menulis isi native-nya ke posisi hasil tepat sebelum pulang (`lebar_kembali`).
+            Some(Jenis::Lebar) => c.blok.iter().all(|b| !matches!(b.akhir, Some(Akhir::Kembali { .. } | Akhir::KembaliNilai { .. }))
+                || lebar_kembali(b).is_some()),
             // Hasil milik VM: `StrukturUlang` di callee jadi `Struktur` saat disalin (lihat `sisipkan`).
             None => kembali.iter().all(|a| matches!(a, Akhir::KembaliNilai { .. })),
             _ => false,
@@ -1303,6 +1425,12 @@ impl Pembangun<'_> {
     /// kembaliannya lompat ke blok lanjutan tempat pemanggil melanjutkan (`Pembangun::lanjutan`).
     fn sisipkan(&mut self, b: Blok, ip: usize, isi: &mut Vec<Option<Nilai>>, s: &[Jenis], n: usize) -> Result<Akhir, String> {
         let (c, fid) = self.sisip[n].clone().expect("diperiksa bisa_sisip");
+        self.sisipkan_dari(b, ip, isi, s, c, fid, self.r.spek[ip])
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn sisipkan_dari(&mut self, b: Blok, ip: usize, isi: &mut Vec<Option<Nilai>>, s: &[Jenis], c: std::sync::Arc<Fungsi>, fid: u32,
+        spek: Option<Jenis>) -> Result<Akhir, String> {
         let a = self.f.chunk.code[ip].arg as usize;
         let t = isi.len();
         let geser = t - a;
@@ -1316,19 +1444,32 @@ impl Pembangun<'_> {
         self.maks_sisip = self.maks_sisip.max(geser + c.maks);
         let nv = |v: Nilai| Nilai(v.0 + dasar_n);
         let nb = |x: Blok| Blok(x.0 + dasar_b);
-        let keadaan = |k: &Keadaan| -> Keadaan {
+        // Seluruh rantai callee dipetakan (AGI-20261119-46): nilai lewat `nv`, `geser` bingkai yang sudah disisipkan
+        // callee ditambah `geser` (mutlak dari dasar unit), dan ujungnya (bingkai callee) mendapat induk pemanggil.
+        fn petakan(k: &Keadaan, nv: &dyn Fn(Nilai) -> Nilai, fid: u32, geser: usize, induk: &Box<Keadaan>) -> Keadaan {
             let mut x = k.clone();
             x.isi = k.isi.iter().map(|v| v.map(nv)).collect();
             x.maya = k.maya.iter().map(|m| super::Maya { tag: nv(m.tag), muatan: m.muatan.iter().map(|v| nv(*v)).collect(), ..m.clone() }).collect();
-            if x.induk.is_none() { x.fid = Some(fid); x.geser = geser; x.induk = Some(induk.clone()); }
+            match &k.induk {
+                None => { x.fid = Some(fid); x.geser = geser; x.induk = Some(induk.clone()); }
+                Some(i) => { x.geser += geser; x.induk = Some(Box::new(petakan(i, nv, fid, geser, induk))); }
+            }
             x
-        };
+        }
+        let keadaan = |k: &Keadaan| -> Keadaan { petakan(k, &nv, fid, geser, &induk) };
         let jaga = |j: &Jaga| Jaga { keadaan: keadaan(&j.keadaan), spek: j.spek, puncak_vm: j.puncak_vm };
         let jo = |j: &Option<Jaga>| j.as_ref().map(jaga);
         let lanjut = Blok(dasar_b + c.blok.len() as u32);
-        let hasil = match self.r.spek[ip] {
-            Some(j @ (Jenis::Bulat | Jenis::Pecahan)) => Some(self.j.nilai_baru(tipe_jenis(j)?.ok_or("hasil angka")?)),
+        let hasil = match spek {
+            Some(j @ (Jenis::Bulat | Jenis::Pecahan | Jenis::Lebar)) => Some(self.j.nilai_baru(tipe_jenis(j)?.ok_or("hasil angka")?)),
             _ => None,
+        };
+        let lebar = spek == Some(Jenis::Lebar);
+        // Callee yang mengembalikan struct berbayangan: pemanggil menerimanya sebagai bayangan (parameter blok lanjutan).
+        let kembalian = if hasil.is_none() && self.bayang_aktif { self.kembalian_struktur(&c) } else { None };
+        let mparams: Vec<Nilai> = match kembalian {
+            Some((_, apung, n, _)) => (0..n).map(|k| self.j.nilai_baru(if apung >> k & 1 == 1 { Tipe::F } else { Tipe::I })).collect(),
+            None => Vec::new(),
         };
         // Bayangan varian argumen pemanggil yang tidak pernah ditulis callee: rantai `match` dan payload angka atasnya
         // dilipat (callee cuma membaca posisi parameternya kalau tidak ada instruksi yang menulisnya).
@@ -1353,7 +1494,13 @@ impl Pembangun<'_> {
             // Tuple maya (langkah 105): `PayloadLokal` yang dilipat — (posisi callee, bayangan, varian yang sah).
             let mut tmaya: Option<(usize, bayang::Bayang, u64)> = None;
             let turunan = tuple_turun.get(&bi).cloned();
+            let kembali_bayang = kembalian.is_some() && matches!(&blk.akhir, Some(Akhir::KembaliNilai { bayang: Some(_), .. }));
+            // Hasil 128 bit: `TulisLebar` terakhirnya tidak disalin, isinya jadi parameter blok lanjutan.
+            let kembali_lebar = if lebar { lebar_kembali(blk) } else { None };
             for (ii, i) in blk.inst.iter().enumerate() {
+                if kembali_lebar.is_some() && ii + 1 == blk.inst.len() { continue; }
+                // Struct hasil callee tidak dibangun: pemanggil menerimanya sebagai bayangan.
+                if kembali_bayang && ii + 1 == blk.inst.len() && matches!(i, Inst::Wujud(_)) { continue; }
                 let mut pra = Vec::new();
                 // `PayloadLokal` atas argumen berbayangan yang semua variannya ber-payload tuple lengkap: tidak ditulis.
                 // Cuma di lengan tuple: pembaca pertama posisinya di blok ini `Baca` elemen (lengan payload tunggal
@@ -1437,6 +1584,19 @@ impl Pembangun<'_> {
                             let h = nv(tujuan.expect("hasil pembantu payload"));
                             Inst::Pilih { hasil: h, jika: v, ya: v, tidak: v }
                         })
+                    }
+                    // Bacaan field angka atas argumen berbayangan struct: isi bayangannya, statusnya "berhasil" (4).
+                    Inst::Pembantu { pb: Pb::FieldLokal, args, hasil: Some(st), keluar: Some(k), .. } => {
+                        let (Some(Arg::I64(l)), Some(Arg::I64(sf))) = (args.first(), args.get(1)) else { unreachable!("bentuk field_lokal") };
+                        let sf = unsafe { &*(*sf as *const crate::jit::lambat::SitusField) };
+                        let j = match sf.jenis { 1 => Some(Jenis::Bulat), 5 => Some(Jenis::Pecahan), _ => None };
+                        let nama = unsafe { &*sf.nama };
+                        j.filter(|_| !sf.privat)
+                            .and_then(|j| bayang_arg(self, *l as usize).and_then(|x| self.field_bayang(&x, nama, j).map(|v| (x.tag, v))))
+                            .map(|(tag, v)| {
+                                pra.push(Inst::KonstI { hasil: nv(*st), nilai: 4 });
+                                Inst::Pilih { hasil: nv(*k), jika: tag, ya: v, tidak: v }
+                            })
                     }
                     Inst::Pembantu { pb: Pb::PayloadAngkaLokal, args, hasil: Some(st), keluar: Some(k), .. } => {
                         let (Some(Arg::I64(l)), Some(Arg::I32(jk))) = (args.first(), args.get(2)) else { unreachable!("bentuk payload_angka_lokal") };
@@ -1552,8 +1712,14 @@ impl Pembangun<'_> {
                     Akhir::Keluar { keadaan: kk }
                 }
                 Akhir::Kembali { nilai, .. } => Akhir::Lompat { ke: lanjut, args: vec![nv(nilai)] },
+                Akhir::KembaliNilai { .. } if kembali_lebar.is_some() =>
+                    Akhir::Lompat { ke: lanjut, args: vec![nv(kembali_lebar.expect("diperiksa"))] },
                 // Hasil milik VM: ke posisi fungsinya, seperti `Return` VM.
-                Akhir::KembaliNilai { pos } => {
+                Akhir::KembaliNilai { bayang, .. } if kembalian.is_some() && bayang.is_some() => {
+                    let by = bayang.expect("diperiksa");
+                    Akhir::Lompat { ke: lanjut, args: by.isi.iter().map(|v| nv(*v)).collect() }
+                }
+                Akhir::KembaliNilai { pos, .. } => {
                     if let Some((ke, x, baik)) = tmaya.take().filter(|t| t.0 == pos) {
                         let mut m = self.maya_dari(ke + geser, &bayang::Bayang { basi: baik, ..x });
                         m.tuple = true;
@@ -1569,7 +1735,16 @@ impl Pembangun<'_> {
             };
             self.j.blok.push(DataBlok { ip: blk.ip, params: blk.params.iter().map(|p| nv(*p)).collect(), inst, akhir: Some(akhir) });
         }
-        self.j.blok.push(DataBlok { ip: ip + 1, params: hasil.into_iter().collect(), inst: Vec::new(), akhir: None });
+        let mut params_lanjut: Vec<Nilai> = hasil.into_iter().collect();
+        params_lanjut.extend(mparams.iter().copied());
+        self.j.blok.push(DataBlok { ip: ip + 1, params: params_lanjut, inst: Vec::new(), akhir: None });
+        if let Some((_, apung, n, i)) = kembalian {
+            let tag = self.konst_i(lanjut, i as i64);
+            let bit = 1u64 << i;
+            let muatan = (0..n).map(|k| (if apung >> k & 1 == 1 { Jenis::Pecahan } else { Jenis::Bulat }, mparams[k], bit)).collect();
+            self.bayang.insert(geser - 1, bayang::Bayang { tag, mungkin: bit, muatan, basi: bit });
+            self.lahir.push(geser - 1);
+        }
         let _ = s;
         // Masuk: parameter blok masuk callee = isi native argumennya di pemanggil.
         let args: Vec<Nilai> = c.posisi_masuk.iter().map(|p| isi[*p + geser]).collect::<Option<Vec<_>>>()
@@ -1581,6 +1756,52 @@ impl Pembangun<'_> {
         isi.truncate(geser - 1);
         isi.push(hasil);
         Ok(Akhir::Lompat { ke: nb(c.masuk), args })
+    }
+
+    /// Operand kanan `+` di posisi `p` yang baru saja ditulis instruksi terakhir blok ini — `str(n)` atas bulat native
+    /// atau konstanta teks — dicabut dari blok: `tambah_kanan` menyambungnya langsung ke teks kiri.
+    fn kanan_teks(&mut self, b: Blok, p: usize) -> Option<super::Kanan> {
+        let blk = &mut self.j.blok[b.0 as usize];
+        let k = match blk.inst.last()? {
+            Inst::TeksBulat { pos, n } if *pos == p => super::Kanan::Bulat(*n),
+            Inst::Taruh { pos, alamat } if *pos == p && *alamat != 0
+                && matches!(unsafe { &*(*alamat as *const crate::vm::value::VmValue) }, crate::vm::value::VmValue::Str(_)) =>
+                super::Kanan::Konst(*alamat),
+            _ => return None,
+        };
+        blk.inst.pop();
+        Some(k)
+    }
+
+    /// Konstanta teks kiri `+` di posisi `p` yang ditaruh tepat sebelum operand kanan yang sudah dicabut (`kanan_teks`):
+    /// dicabut juga, `tambah_kanan` membangun hasilnya tanpa klon. Di antaranya tidak ada jaga, jadi deopt tidak membacanya.
+    fn kiri_teks(&mut self, b: Blok, p: usize) -> i64 {
+        let blk = &mut self.j.blok[b.0 as usize];
+        match blk.inst.last() {
+            Some(Inst::Taruh { pos, alamat }) if *pos == p && *alamat != 0 && alamat & 1 == 0
+                && matches!(unsafe { &*(*alamat as *const crate::vm::value::VmValue) }, crate::vm::value::VmValue::Str(_)) => {
+                let a = *alamat;
+                blk.inst.pop();
+                a
+            }
+            _ => 0,
+        }
+    }
+
+    /// Argumen bawaan polos yang baru saja disalin instruksi terakhir blok ini dari lokal di bawah posisi fungsinya
+    /// (`Muat`) atau dari konstanta (`Taruh`): salinannya dicabut, bawaannya meminjam dari asalnya (`Inst::Bawaan`).
+    fn sumber_argumen(&mut self, b: Blok, t: usize, a: usize) -> Vec<i64> {
+        let blk = &mut self.j.blok[b.0 as usize];
+        let n = blk.inst.len();
+        if a == 0 || n < a { return Vec::new(); }
+        let sumber: Option<Vec<i64>> = blk.inst[n - a..].iter().enumerate().map(|(k, i)| match i {
+            // Pindahan juga: lokal yang mati sesudahnya tetap memegang nilainya sampai ditimpa atau di-`Pop`.
+            Inst::Muat { lokal, ke, .. } if *ke == t - a + k && *lokal + a + 1 <= t => Some((*lokal as i64) << 1),
+            Inst::Taruh { pos, alamat } if *pos == t - a + k && *alamat != 0 && alamat & 1 == 0 => Some(alamat | 1),
+            _ => None,
+        }).collect();
+        if sumber.is_some() { blk.inst.truncate(n - a); }
+        sumber.unwrap_or_default()
     }
 
     fn ke_l(&mut self, b: Blok, v: Nilai) -> Nilai {
@@ -1694,7 +1915,10 @@ impl Pembangun<'_> {
                 let di = self.keadaan_di(ip, isi);
                 let sesudah = self.keadaan_di(ip + 1, &isi[..t - a - 1]);
                 let h = self.j.nilai_baru(Tipe::I);
-                self.dorong(b, Inst::Panggil { hasil: h, callee: c, args, di, sesudah });
+                let dasar = std::env::var("JRG_JIT_DASAR").map_or(true, |v| v != "mati")
+                    .then(|| super::penjaga_dasar(&self.r.callee[c])).flatten()
+                    .filter(|d| d.param < args.len() && !matches!(d.hasil, super::HasilDasar::Param(q) if q >= args.len()));
+                self.dorong(b, Inst::Panggil { hasil: h, callee: c, args, di, sesudah, dasar });
                 isi.truncate(t - a - 1);
                 isi.push(Some(h));
             }

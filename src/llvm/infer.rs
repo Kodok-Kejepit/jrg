@@ -37,7 +37,16 @@ impl Codegen {
     pub fn simpulkan_tipe_return_dgn(
         &self, decl: &FnDecl, subst: &TypeSubst, awal: &[(String, JrgType)],
     ) -> Option<JrgType> {
-        let FnBody::Block(body) = &*decl.body else { return None };
+        // `fn f() = e` dibaca sebagai blok berekor `e`; dulu tidak tersimpulkan sama sekali (nilainya "dibuang").
+        let blok_ekspr;
+        let body = match &*decl.body {
+            FnBody::Block(b) => b,
+            FnBody::Expr(e) => {
+                blok_ekspr = crate::parser::Block { stmts: vec![], tail: Some(e.clone()), span: e.span() };
+                &blok_ekspr
+            }
+            FnBody::Abstrak => return None,
+        };
 
         let mut lokal = Lokal::new();
         // `var` tingkat modul dulu: parameter dan tangkapan boleh membayanginya,
@@ -190,7 +199,8 @@ impl Codegen {
     fn sisa_mati(&self, s: &Stmt, lokal: &Lokal) -> bool {
         let i = match s { Stmt::If(i) => i, Stmt::Expr(e) => match &**e { Expr::If(i) => i, _ => return false }, _ => return false };
         // `return` atau `panik(..)` di ujung cabang yang pasti diambil: blok sesudahnya tidak tercapai.
-        matches!(self.cabang_statis(i, lokal), Some(Some(b)) if super::codegen_statis::blok_menyimpang(b))
+        matches!(self.cabang_statis(i, lokal), Some(Some(b)) if super::codegen_statis::blok_menyimpang(b)
+            && self.panik_bawaan(&|n| lokal.contains_key(n)))
     }
 
     pub(crate) fn telusuri_stmt(
@@ -213,7 +223,18 @@ impl Codegen {
                 // Lokal yang tumbuh bertipe hasil analisisnya, bukan tipe nilai awalnya.
                 let t = self.tipe_dari_anotasi(&v.ty.clone().unwrap_or(TypeExpr::Inferred), subst)
                     .or_else(|| lokal.get(&format!("{}{}", AWALAN_TUMBUH, v.name)).cloned())
-                    .or_else(|| v.init.as_ref().and_then(|e| self.tipe_ekspresi(e, lokal, subst, nama_diri)));
+                    .or_else(|| v.init.as_ref().and_then(|e| self.tipe_ekspresi(e, lokal, subst, nama_diri)))
+                    // `var x = None` tanpa anotasi: penurunannya `Option<any>` (diisi `Some(..)` apa pun belakangan),
+                    // jadi `return x` tersimpulkan sama — dulu tak terbaca dan nilainya ditolak sebagai "dibuang".
+                    .or_else(|| v.init.as_deref().filter(|e| match e {
+                        Expr::Ident(n, _) => n == "None",
+                        Expr::PathExpr { segments, .. } => segments.len() == 2 && segments[0] == "Option" && segments[1] == "None",
+                        _ => false,
+                    }).map(|_| {
+                        let nama = crate::llvm::mangle::mangle_option(&JrgType::Any);
+                        self.opsi_tertunda.borrow_mut().insert(nama.clone(), JrgType::Any);
+                        JrgType::Enum(nama)
+                    }));
                 if let Some(t) = t {
                     lokal.insert(v.name.clone(), t);
                 }
@@ -409,6 +430,28 @@ impl Codegen {
                     .or_else(|| self.option_args.get(&n).cloned())
             }
 
+            // `{ let x = a; ekor }` (mis. turunan `a |> f`): ekornya, dengan nama `let` sederhana dikenal.
+            Expr::Block(b) if b.tail.is_some() => {
+                let mut l = lokal.clone();
+                for st in &b.stmts {
+                    let Stmt::Let(ls) = st else { return None };
+                    let Pattern::Ident { name, .. } = &ls.pattern else { return None };
+                    let t = self.tipe_ekspresi(&ls.init, &l, subst, nama_diri)?;
+                    l.insert(name.clone(), t);
+                }
+                self.tipe_ekspresi(b.tail.as_deref()?, &l, subst, nama_diri)
+            }
+
+            // Gula `f(...v)`/`f(a: 1)` (`::terap*`) atas fungsi bernama: tipe hasil `f` sendiri.
+            Expr::Call { func, args, span }
+                if matches!(&**func, Expr::PathExpr { segments, .. } if segments.len() == 2 && segments[0].is_empty()
+                    && matches!(segments[1].as_str(), "terap" | "terap_bernama"))
+                    && matches!(args.first(), Some(Expr::Ident(..))) =>
+            {
+                let langsung = Expr::Call { func: Box::new(args[0].clone()), args: Vec::new(), span: *span };
+                self.tipe_ekspresi(&langsung, lokal, subst, nama_diri)
+            }
+
             // `Option::Some(x)` berkualifikasi: sama dengan `Some(x)`.
             Expr::Call { func, args, .. }
                 if args.len() == 1 && matches!(&**func, Expr::PathExpr { segments, .. }
@@ -455,6 +498,12 @@ impl Codegen {
 
             Expr::Unary { op: UnaryOp::Neg, expr, .. } => self.tipe_ekspresi(expr, lokal, subst, nama_diri),
             Expr::Unary { op: UnaryOp::Not, .. } => Some(JrgType::Bool),
+            // `<-ch`: isi channel-nya; channel yang tak pernah dikirimi menjawab nilai bertag (`codegen_recv`).
+            Expr::Recv { chan, .. } => match self.tipe_ekspresi(chan, lokal, subst, nama_diri)? {
+                JrgType::Chan(e) if *e == JrgType::Never => Some(JrgType::Any),
+                JrgType::Chan(e) => Some(*e),
+                _ => None,
+            },
 
             Expr::Binary { op, lhs, rhs, .. } => match op {
                 BinaryOp::Eq | BinaryOp::Ne | BinaryOp::Lt | BinaryOp::Le
@@ -751,6 +800,22 @@ impl Codegen {
                     },
                 }
             }
+            // `ptr::`: pegangannya struct native, isinya nilai bertag.
+            Expr::Call { func, args, .. }
+                if matches!(func.as_ref(), Expr::PathExpr { segments, .. }
+                    if matches!(tanpa_awalan_bawaan(segments), [a, _] if a == "ptr")) =>
+            {
+                let Expr::PathExpr { segments, .. } = func.as_ref() else { return None };
+                let [_, b] = tanpa_awalan_bawaan(segments) else { return None };
+                Some(match (b.as_str(), args.len()) {
+                    ("new", 0 | 1) | ("null", 0) => JrgType::Struct(super::codegen_ptr::LABEL_PTR.into()),
+                    ("get" | "deref" | "inc" | "dec", 1) | ("update", 2) => JrgType::Any,
+                    ("is_null", 1) => JrgType::Bool,
+                    ("addr", 1) => JrgType::I64,
+                    ("set", 2) | ("free", 1) => JrgType::Unit,
+                    _ => return None,
+                })
+            }
             // `fmt::sprint(..)`, `str::to_string(..)` dan `str::join(..)` selalu menjawab teks.
             Expr::Call { func, .. }
                 if matches!(func.as_ref(), Expr::PathExpr { segments, .. }
@@ -819,7 +884,7 @@ impl Codegen {
                 }
                 let a = self.tipe_ekspresi(then, lokal, subst, nama_diri)?;
                 let b = self.tipe_ekspresi(else_, lokal, subst, nama_diri)?;
-                (a == b).then_some(a)
+                sepakat([Some(a), Some(b)].into_iter())
             }
             Expr::If(i) => {
                 let mut blok = vec![&i.then];
@@ -887,10 +952,20 @@ impl Codegen {
 }
 
 /// Satu tipe kalau semua kandidat terbaca dan sama; selain itu `None`.
-fn sepakat(mut tipe: impl Iterator<Item = Option<JrgType>>) -> Option<JrgType> {
-    let pertama = tipe.next()??;
-    for t in tipe { if t? != pertama { return None; } }
-    Some(pertama)
+/// Lengan `Never` (divergen, atau panggilan rekursif yang tipenya belum diketahui) tidak menyumbang tipe.
+fn sepakat(tipe: impl Iterator<Item = Option<JrgType>>) -> Option<JrgType> {
+    let mut hasil: Option<JrgType> = None;
+    for t in tipe {
+        let t = t?;
+        match &hasil {
+            _ if t == JrgType::Never => {}
+            None => hasil = Some(t),
+            Some(h) if *h == t => {}
+            Some(h) if *h == JrgType::Never => hasil = Some(t),
+            _ => return None,
+        }
+    }
+    Some(hasil.unwrap_or(JrgType::Never))
 }
 
 /// Pola yang tidak mengikat nama apa pun: literal, `_`, rentang, varian unit, alternasinya.

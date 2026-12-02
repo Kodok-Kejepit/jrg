@@ -30,6 +30,14 @@ pub(crate) fn galat_di(pesan: String, span: crate::lexer::Span) -> Signal {
     Signal::RuntimeError(e)
 }
 
+/// Nama tipe tertulis kalau `v` penanda `var x: T` yang belum diisi.
+fn tipe_belum_diisi(v: &Value) -> Option<&str> {
+    match v {
+        Value::Enum { type_name, variant, .. } if type_name == crate::interpreter::TIPE_BELUM_DIISI => Some(variant),
+        _ => None,
+    }
+}
+
 /// Nama akar sebuah jalur target (`x` pada `x[0].a`) beserta lokasinya.
 fn akar_jalur(tgt: &Expr) -> Option<(&str, crate::lexer::Span)> {
     let mut kini = tgt;
@@ -76,6 +84,9 @@ impl Interpreter {
             let belum = |env: &Env| galat_di(env.pesan_sasaran_tugas(name), *span);
             let new_val = if matches!(op, AssignOp::Eq) { rhs } else {
                 let cur = env.get_variabel(name).ok_or_else(|| belum(env))?;
+                if let Some(t) = tipe_belum_diisi(&cur) {
+                    return Err(galat_di(crate::interpreter::pesan_dibaca_sebelum_diisi(name, t), *span));
+                }
                 // Galat operatornya lahir tanpa lokasi; di VM caret-nya di nama sasarannya.
                 self.apply_assign_op(op, cur, rhs).map_err(|e| match e {
                     Signal::RuntimeError(r) => Signal::RuntimeError(r.fill_span(*span)),
@@ -89,8 +100,13 @@ impl Interpreter {
         // Akar jalur diperiksa DULU, sebelum index mana pun dihitung: `x[f()] = 1` atas `x`
         // yang tidak ada gagal tanpa memanggil `f`, urutan yang sama dengan VM.
         if let Some((akar, span)) = akar_jalur(tgt) {
-            if env.get(akar).is_none() {
-                return Err(galat_di(env.pesan_sasaran_tugas(akar), span));
+            match env.get(akar) {
+                None => return Err(galat_di(env.pesan_sasaran_tugas(akar), span)),
+                // Menulis KE DALAM `var x: T` yang belum diisi membacanya dulu: kalimat yang sama dengan membacanya
+                // (dulu ``enum:belum-diisi` tidak punya field``, nama internal penandanya).
+                Some(v) => if let Some(t) = tipe_belum_diisi(&v) {
+                    return Err(galat_di(crate::interpreter::pesan_dibaca_sebelum_diisi(akar, t), span));
+                },
             }
         }
         // Jalur bersarang: `a[i]`, `p.x`, `grid[0][1]`, `daftar[0].nama`,
@@ -276,28 +292,27 @@ impl Interpreter {
         tgt: &Expr,
         env: &mut Env,
     ) -> Result<(String, Vec<Langkah>), Signal> {
-        let mut steps: Vec<Langkah> = Vec::new();
+        // Jalur dikumpulkan dari luar ke dalam, lalu indeksnya DIHITUNG dari kiri ke kanan seperti tiga mesin lain —
+        // dulu dihitung sambil mengumpulkan, jadi `g[a()][b()]` menjalankan `b()` sebelum `a()` (AGI-20261120-03).
+        let mut jalur: Vec<&Expr> = Vec::new();
         let mut kini = tgt;
         let root = loop {
             match kini {
                 Expr::Ident(name, _) => break name.clone(),
-                Expr::Index { obj, idx, .. } => {
-                    let v = self.eval_expr(idx, env)?;
-                    steps.push(Langkah::Index(v, kini.span()));
-                    kini = obj;
-                }
-                Expr::Field { obj, field, .. } => {
-                    steps.push(Langkah::Field(field.clone(), kini.span()));
-                    kini = obj;
-                }
+                Expr::Index { obj, .. } | Expr::Field { obj, .. } => { jalur.push(kini); kini = obj; }
                 lain => {
                     return runtime_err!("{}", crate::interpreter::pesan_bukan_sasaran(lain));
                 }
             }
         };
-        // Dikumpulkan dari luar ke dalam, jadi dibalik supaya urutannya
-        // sama dengan urutan penulisannya.
-        steps.reverse();
+        let mut steps: Vec<Langkah> = Vec::with_capacity(jalur.len());
+        for e in jalur.into_iter().rev() {
+            match e {
+                Expr::Index { idx, .. } => { let v = self.eval_expr(idx, env)?; steps.push(Langkah::Index(v, e.span())); }
+                Expr::Field { field, .. } => steps.push(Langkah::Field(field.clone(), e.span())),
+                _ => unreachable!("cuma Index/Field yang dikumpulkan"),
+            }
+        }
         Ok((root, steps))
     }
 

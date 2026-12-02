@@ -26,18 +26,13 @@ fn b64url_ketat(s: &str, bagian: &str) -> Result<Vec<u8>, String> {
     })
 }
 
-/// Objek JSON tanpa kunci kembar — dua pembaca yang memilih kunci berbeda adalah dua token berbeda.
+/// Objek JSON tanpa kunci kembar — dua pembaca yang memilih kunci berbeda adalah dua token berbeda. Kunci kembar
+/// ditolak `json_inti::urai` sendiri (lewat himpunan); pemindaian ulang di sini dulu kuadratik, dan dijalankan atas
+/// kepala SEBELUM tanda tangan diperiksa — DoS tanpa rahasia (AGI-20261201-13).
 fn objek_json(teks: &[u8], bagian: &str) -> Result<Vec<(String, crate::json_inti::Json)>, String> {
     let s = std::str::from_utf8(teks).map_err(|_| format!("{} token bukan UTF-8", bagian))?;
     match crate::json_inti::urai(s) {
-        Ok(crate::json_inti::Json::Obj(isi)) => {
-            for (i, (k, _)) in isi.iter().enumerate() {
-                if isi[..i].iter().any(|(j, _)| j == k) {
-                    return Err(format!("{} token memuat kunci `{}` dua kali", bagian, k));
-                }
-            }
-            Ok(isi)
-        }
+        Ok(crate::json_inti::Json::Obj(isi)) => Ok(isi),
         Ok(_) => Err(format!("{} token bukan objek JSON", bagian)),
         Err(e) => Err(format!("{} token bukan JSON yang sah: {}", bagian, e)),
     }
@@ -163,6 +158,11 @@ mod tes {
         assert!(periksa(&b.join("."), K, Some(0)).unwrap_err().contains("tidak cocok"));
         // Kunci kembar: dua pembaca bisa memilih `admin` yang berbeda.
         assert!(periksa(&token(KEPALA, r#"{"admin":false,"admin":true}"#), K, Some(0)).unwrap_err().contains("dua kali"));
+        // AGI-20261201-13: kepala raksasa berkunci unik (tanda tangan palsu) ditolak dalam waktu linear.
+        let besar = format!("{{{}}}", (0..40_000).map(|i| format!("\"k{}\":0", i)).collect::<Vec<_>>().join(","));
+        let mulai = std::time::Instant::now();
+        assert!(periksa(&token(&besar, "{}"), K, Some(0)).is_err());
+        assert!(mulai.elapsed() < std::time::Duration::from_secs(2), "kepala 40 ribu kunci: {:?}", mulai.elapsed());
         assert!(periksa(&token(r#"{"alg":"HS256","alg":"none"}"#, "{}"), K, Some(0)).unwrap_err().contains("dua kali"));
         assert!(periksa(&token(r#"{"alg":"HS256","crit":["x"]}"#, "{}"), K, Some(0)).unwrap_err().contains("crit"));
         // Ejaan kedua: padding dan alfabet base64 biasa.

@@ -2,7 +2,7 @@
 // Dispatch untuk namespace `str::` (format/pad/case/split/join/slice,
 
 use crate::interpreter::{Value, Signal, RuntimeError, EvalResult, Interpreter};
-use crate::interpreter::eval_expr::{bulat_untuk, cacah_untuk};
+use crate::interpreter::eval_expr::{bulat_untuk, cacah_untuk, jumlah_untuk};
 use crate::runtime_err;
 use super::NativeFnKind;
 
@@ -48,21 +48,82 @@ pub(crate) fn gabung(nama: &str, args: &[Value]) -> EvalResult {
 /// Inti teks murni untuk dua pintu: lengan interpreter di bawah dan pintu VM (`stdlib::koleksi`, yang
 /// memanggilnya langsung kalau argumennya teks — tanpa jembatan nilai). Satu definisi per operasi.
 pub(crate) mod inti {
-    pub fn upper(s: &str) -> String { s.to_uppercase() }
-    pub fn lower(s: &str) -> String { s.to_lowercase() }
+    /// Varian `_ke` menulis ke ujung `o` (pintu VM memberi penyangga cadangan, tanpa alokasi baru); varian
+    /// biasa = `_ke` ke teks kosong, jadi dua pintu tetap satu definisi.
+    pub fn upper(s: &str) -> String { let mut o = String::new(); upper_ke(s, &mut o); o }
+    pub fn upper_ke(s: &str, o: &mut String) {
+        if s.is_ascii() { let n = o.len(); o.reserve(s.len()); o.push_str(s); o[n..].make_ascii_uppercase(); } else { o.push_str(&s.to_uppercase()) }
+    }
+    pub fn lower(s: &str) -> String { let mut o = String::new(); lower_ke(s, &mut o); o }
+    pub fn lower_ke(s: &str, o: &mut String) {
+        if s.is_ascii() { let n = o.len(); o.reserve(s.len()); o.push_str(s); o[n..].make_ascii_lowercase(); } else { o.push_str(&s.to_lowercase()) }
+    }
     pub fn trim(s: &str) -> String { s.trim().to_string() }
-    pub fn reverse(s: &str) -> String { s.chars().rev().collect() }
+    pub fn reverse(s: &str) -> String { let mut o = String::new(); reverse_ke(s, &mut o); o }
+    /// Teks ASCII dibalik per byte (hasilnya sama dengan per karakter, tanpa mendekode UTF-8).
+    pub fn reverse_ke(s: &str, o: &mut String) {
+        if s.is_ascii() {
+            // Aman: tiap byte ASCII adalah satu karakter, urutan apa pun tetap UTF-8 sah.
+            let b = unsafe { o.as_mut_vec() };
+            let n = b.len();
+            b.extend_from_slice(s.as_bytes());
+            b[n..].reverse();
+            return;
+        }
+        o.reserve(s.len());
+        o.extend(s.chars().rev());
+    }
+    pub fn replace(s: &str, dari: &str, ke: &str) -> Result<String, String> {
+        let mut o = String::new();
+        replace_ke(s, dari, ke, &mut o)?;
+        Ok(o)
+    }
     /// Hasilnya diukur SEBELUM dibangun: pola kosong atau kecocokan banyak kali pengganti panjang dulu
     /// membangun gigabita dari masukan sekilobita dan prosesnya mati (`memory allocation .. failed`).
-    pub fn replace(s: &str, dari: &str, ke: &str) -> Result<String, String> {
+    /// Penggantiannya algoritma `str::replace` sendiri (`match_indices`), ditulis ke `o`.
+    pub fn replace_ke(s: &str, dari: &str, ke: &str, o: &mut String) -> Result<(), String> {
+        // Pola satu byte selalu ASCII, jadi memecah di byte itu tetap menjaga UTF-8.
+        let satu = (dari.len() == 1).then(|| dari.as_bytes()[0]);
+        let mut ukuran = s.len();
         if ke.len() > dari.len() {
-            let n = if dari.is_empty() { s.chars().count() + 1 } else { s.matches(dari).count() } as i128;
+            let n = match satu {
+                Some(d) => s.bytes().filter(|&b| b == d).count(),
+                None if dari.is_empty() => s.chars().count() + 1,
+                None => s.matches(dari).count(),
+            } as i128;
             let total = (s.len() as i128).saturating_add(n.saturating_mul((ke.len() - dari.len()) as i128));
             if total > crate::interpreter::MAKS_TEKS_HASIL {
                 return Err(crate::interpreter::pesan_ganti_kegedean("str::replace", n, ke.chars().count(), total));
             }
+            ukuran = total as usize;
         }
-        Ok(s.replace(dari, ke))
+        o.reserve(ukuran);
+        if let Some(d) = satu {
+            // Aman: `ukuran` (dipesan di atas) >= hasil; cuma byte utuh `s` dan `ke` ditulis, dipecah di byte ASCII.
+            unsafe {
+                let v = o.as_mut_vec();
+                let (p, mut k) = (v.as_mut_ptr(), v.len());
+                for &b in s.as_bytes() {
+                    if b == d {
+                        std::ptr::copy_nonoverlapping(ke.as_ptr(), p.add(k), ke.len());
+                        k += ke.len();
+                    } else {
+                        *p.add(k) = b;
+                        k += 1;
+                    }
+                }
+                v.set_len(k);
+            }
+            return Ok(());
+        }
+        let mut akhir = 0;
+        for (i, m) in s.match_indices(dari) {
+            o.push_str(&s[akhir..i]);
+            o.push_str(ke);
+            akhir = i + m.len();
+        }
+        o.push_str(&s[akhir..]);
+        Ok(())
     }
     pub fn contains(s: &str, p: &str) -> bool { s.contains(p) }
     pub fn starts_with(s: &str, p: &str) -> bool { s.starts_with(p) }
@@ -117,7 +178,7 @@ impl Interpreter {
                         "str::pad_left butuh (s, lebar[, isi]) — mau dilebarkan sampai berapa?");
                 }
                 let s  = format!("{}", args[0]);
-                let w  = if args.len() > 1 { cacah_untuk("str::pad_left", &args[1])? } else { 0 };
+                let w  = if args.len() > 1 { jumlah_untuk("str::pad_left", "lebar", &args[1])? } else { 0 };
                 let pc = Self::isi_pad("str::pad_left", args)?;
                 let n  = s.chars().count();
                 if n >= w { return Ok(Value::Str(std::sync::Arc::new(s))); }
@@ -135,7 +196,7 @@ impl Interpreter {
                         "str::pad_right butuh (s, lebar[, isi]) — mau dilebarkan sampai berapa?");
                 }
                 let s  = format!("{}", args[0]);
-                let w  = if args.len() > 1 { cacah_untuk("str::pad_right", &args[1])? } else { 0 };
+                let w  = if args.len() > 1 { jumlah_untuk("str::pad_right", "lebar", &args[1])? } else { 0 };
                 let pc = Self::isi_pad("str::pad_right", args)?;
                 let n  = s.chars().count();
                 if n >= w { return Ok(Value::Str(std::sync::Arc::new(s))); }
@@ -153,7 +214,7 @@ impl Interpreter {
                         "str::center butuh (s, lebar[, isi]) — mau dilebarkan sampai berapa?");
                 }
                 let s  = format!("{}", args[0]);
-                let w  = if args.len() > 1 { cacah_untuk("str::center", &args[1])? } else { 0 };
+                let w  = if args.len() > 1 { jumlah_untuk("str::center", "lebar", &args[1])? } else { 0 };
                 let pc = Self::isi_pad("str::center", args)?;
                 let n  = s.chars().count();
                 if n >= w { return Ok(Value::Str(std::sync::Arc::new(s))); }
@@ -183,11 +244,7 @@ impl Interpreter {
                 // Satu angka utuh (`-3.5`, ` 42 `), bukan "tiap karakter digit, `.` atau `-`" —
                 // yang dulu menjawab true untuk `-`, `.` dan `1.2.3`.
                 let s = teks1(args, "str::is_numeric")?;
-                let t = s.trim();
-                let t = t.strip_prefix('-').unwrap_or(t);
-                let (bulat, pecahan) = t.split_once('.').unwrap_or((t, ""));
-                let digit = |x: &str| x.chars().all(|c| c.is_ascii_digit());
-                Ok(Value::Bool(digit(bulat) && digit(pecahan) && !(bulat.is_empty() && pecahan.is_empty())))
+                Ok(Value::Bool(teks_angka(&s)))
             }
             StrIsAlpha   => { let s = teks1(args, "str::is_alpha")?; Ok(Value::Bool(!s.is_empty() && s.chars().all(|c| c.is_alphabetic()))) }
             StrIsAlphaNum => { let s = teks1(args, "str::is_alphanumeric")?; Ok(Value::Bool(!s.is_empty() && s.chars().all(|c| c.is_alphanumeric()))) }
@@ -410,7 +467,7 @@ impl Interpreter {
                 // Argumen ketiga adalah PANJANG, bukan indeks akhir. Itu beda
                 // dari `str::slice`, dan bedanya disengaja — keduanya memang
                 // dua fungsi, bukan dua nama untuk satu fungsi.
-                let len = if args.len() > 2 { cacah_untuk("str::substr", &args[2])? } else { n - start };
+                let len = if args.len() > 2 { jumlah_untuk("str::substr", "panjang", &args[2])? } else { n - start };
                 let end = start.saturating_add(len).min(n);
                 Ok(Value::teks(crate::interpreter::potong_karakter(&t, n, start, end)))
             }
@@ -455,6 +512,13 @@ impl SegmenFormat {
                 sisa = "";
                 break;
             };
+            // `{` lain sebelum `}`: yang ini teks biasa, pemindaian lanjut dari `{` berikutnya — `{"x": {}}` dulu
+            // dibaca satu placeholder berisi `"x": {` (AGI-20261120-11).
+            if let Some(lain) = ekor[1..rel].find('{') {
+                teks.push_str(&ekor[..lain + 1]);
+                sisa = &ekor[lain + 1..];
+                continue;
+            }
             let isi = &ekor[1..rel];
             if isi.is_empty() {
                 if !teks.is_empty() { keluar.push(SegmenFormat::Teks(std::mem::take(&mut teks))); }
@@ -517,4 +581,14 @@ impl SegmenFormat {
         }
         Ok(n)
     }
+}
+
+
+/// Satu angka utuh (`-3.5`, ` 42 `) — satu definisi untuk `str::is_numeric` dan `s.is_numeric()` (AGI-20261119-51).
+pub(crate) fn teks_angka(s: &str) -> bool {
+    let t = s.trim();
+    let t = t.strip_prefix('-').unwrap_or(t);
+    let (bulat, pecahan) = t.split_once('.').unwrap_or((t, ""));
+    let digit = |x: &str| x.chars().all(|c| c.is_ascii_digit());
+    digit(bulat) && digit(pecahan) && !(bulat.is_empty() && pecahan.is_empty())
 }

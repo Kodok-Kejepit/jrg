@@ -1022,13 +1022,29 @@ impl Codegen {
         }
         if nil_var.is_empty() { return hasil; }
 
+        // Putaran berikutnya untuk closure yang saling memanggil (`genap`/`ganjil`): closure lain dikenal lewat tipe
+        // yang sudah tersimpulkan, atau `Fn(.., Never)` sementara, sampai tidak ada yang berubah.
+        let mut arg: HashMap<String, Vec<JrgType>> = arg.clone();
+        for putaran in 0..4 {
+        let sebelum = hasil.len() + arg.len();
+        let mut lain: Vec<(String, JrgType)> = Vec::new();
+        if putaran > 0 {
+            for m in &nil_var {
+                match hasil.get(m) {
+                    Some(t) => lain.push((m.clone(), t.clone())),
+                    None => if let Some(ps) = arg.get(m) {
+                        lain.push((m.clone(), JrgType::Fn(ps.clone(), Box::new(JrgType::Never))));
+                    },
+                }
+            }
+        }
         for st in &body.stmts {
             let Stmt::Assign(a) = st else { continue };
             for (t, val) in a.targets.iter().zip(a.values.iter()) {
                 let Expr::Ident(n, _) = t else { continue };
                 if !nil_var.contains(n) || hasil.contains_key(n) { continue; }
                 let Expr::Closure { params, body: cb, span, .. } = val else { continue };
-                let Some(ptys) = arg.get(n) else { continue };
+                let Some(ptys) = arg.get(n).cloned() else { continue };
                 if ptys.len() != params.len() { continue; }
 
                 let palsu = FnDecl {
@@ -1053,13 +1069,73 @@ impl Codegen {
                 for (i, t) in ptys.iter().enumerate() {
                     s2.insert(format!("$param{}", i), t.clone());
                 }
-                let awal: Vec<(String, JrgType)> = params.iter().enumerate()
-                    .filter_map(|(i, p)| pola_nama(&p.pattern).map(|n| (n, ptys[i].clone())))
-                    .collect();
+                let mut awal: Vec<(String, JrgType)> = lain.iter().filter(|(m, _)| m != n).cloned().collect();
+                awal.extend(params.iter().enumerate()
+                    .filter_map(|(i, p)| pola_nama(&p.pattern).map(|n| (n, ptys[i].clone()))));
+                // Closure `var` lain yang cuma dipanggil dari badan ini: tipe argumennya dibaca di sini.
+                let mut lokal: super::infer::Lokal = awal.iter().cloned().collect();
+                for (m, t) in &hasil { lokal.entry(m.clone()).or_insert_with(|| t.clone()); }
+                let mut panggilan = Vec::new();
+                kumpul_panggilan(cb, &nil_var, &mut panggilan);
+                for (m, args) in panggilan {
+                    if arg.contains_key(&m) { continue; }
+                    let ts: Option<Vec<JrgType>> = args.iter().map(|a| self.tipe_ekspresi(a, &lokal, &s2, "")).collect();
+                    if let Some(ts) = ts { arg.insert(m, ts); }
+                }
                 let Some(ret) = self.simpulkan_tipe_return_dgn(&palsu, &s2, &awal) else { continue };
+                if ret == JrgType::Never { continue; }
                 hasil.insert(n.clone(), JrgType::Fn(ptys.clone(), Box::new(ret)));
             }
         }
+        if hasil.len() + arg.len() == sebelum && putaran > 0 { break; }
+        }
         hasil
+    }
+}
+
+/// Panggilan `m(..)` atas nama di `nama` di dalam sebuah ekspresi (bentuk yang biasa ada di badan closure).
+fn kumpul_panggilan(e: &crate::parser::Expr, nama: &[String], keluar: &mut Vec<(String, Vec<crate::parser::Expr>)>) {
+    use crate::parser::{Expr, MatchBody, Stmt};
+    let blok = |b: &crate::parser::Block, keluar: &mut Vec<(String, Vec<Expr>)>| {
+        for st in &b.stmts {
+            match st {
+                Stmt::Expr(x) => kumpul_panggilan(x, nama, keluar),
+                Stmt::Let(l) => kumpul_panggilan(&l.init, nama, keluar),
+                Stmt::Return(r) => for x in &r.values { kumpul_panggilan(x, nama, keluar) },
+                Stmt::If(i) => kumpul_panggilan(&Expr::If(Box::new(i.clone())), nama, keluar),
+                _ => {}
+            }
+        }
+        if let Some(t) = &b.tail { kumpul_panggilan(t, nama, keluar); }
+    };
+    match e {
+        Expr::Call { func, args, .. } => {
+            if let Expr::Ident(m, _) = &**func {
+                if nama.contains(m) { keluar.push((m.clone(), args.clone())); }
+            }
+            kumpul_panggilan(func, nama, keluar);
+            for a in args { kumpul_panggilan(a, nama, keluar); }
+        }
+        Expr::Binary { lhs, rhs, .. } => { kumpul_panggilan(lhs, nama, keluar); kumpul_panggilan(rhs, nama, keluar); }
+        Expr::Unary { expr, .. } | Expr::Cast { expr, .. } => kumpul_panggilan(expr, nama, keluar),
+        Expr::Ternary { cond, then, else_, .. } => {
+            for x in [cond, then, else_] { kumpul_panggilan(x, nama, keluar); }
+        }
+        Expr::Method { obj, args, .. } => { kumpul_panggilan(obj, nama, keluar); for a in args { kumpul_panggilan(a, nama, keluar); } }
+        Expr::Array { elems, .. } | Expr::Tuple { elems, .. } => for x in elems { kumpul_panggilan(x, nama, keluar) },
+        Expr::Block(b) => blok(b, keluar),
+        Expr::If(i) => {
+            kumpul_panggilan(&i.cond, nama, keluar);
+            blok(&i.then, keluar);
+            for (_, c, b) in &i.else_ifs { kumpul_panggilan(c, nama, keluar); blok(b, keluar); }
+            if let Some(b) = &i.else_ { blok(b, keluar); }
+        }
+        Expr::Match { scrutinee, arms, .. } => {
+            kumpul_panggilan(scrutinee, nama, keluar);
+            for a in arms {
+                match &a.body { MatchBody::Expr(x) => kumpul_panggilan(x, nama, keluar), MatchBody::Block(b) => blok(b, keluar) }
+            }
+        }
+        _ => {}
     }
 }

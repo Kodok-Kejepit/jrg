@@ -134,16 +134,5 @@ fn parse_http_response(resp: &[u8]) -> Result<VmValue, String> {
     Ok(VmValue::map(map))
 }
 
-fn url_encode(s: &str) -> String {
-    let mut out = String::new();
-    for b in s.bytes() {
-        match b {
-            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9'
-            | b'-' | b'_' | b'.' | b'~' => out.push(b as char),
-            b' ' => out.push('+'),
-            _    => { out.push('%'); out.push_str(&format!("{:02X}", b)); }
-        }
-    }
-    out
-}
+use crate::teks_inti::url_encode;
 

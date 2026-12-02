@@ -102,7 +102,15 @@ impl Compiler {
             self.chunk.emit_arg(OpCode::Const, ci);
             let di = self.chunk.add_constant(daftar);
             self.chunk.emit_arg(OpCode::Const, di);
-            self.chunk.emit_arg(OpCode::Call, 3);
+            // Tipe pemilik method yang menulis literalnya: siapa yang boleh membaca field privat basis.
+            let diri = self.chunk.tipe_self.as_deref().map_or(VmValue::Nil, VmValue::str);
+            let ti = self.chunk.add_constant(diri);
+            self.chunk.emit_arg(OpCode::Const, ti);
+            // Field yang ditulis literalnya tidak dibaca dari basis (AGI-20261201-20).
+            let tulis = VmValue::array(fields.iter().map(|f| VmValue::str(&f.name)).collect());
+            let li = self.chunk.add_constant(tulis);
+            self.chunk.emit_arg(OpCode::Const, li);
+            self.chunk.emit_arg(OpCode::Call, 5);
         }
         // Prototipe (argumen `BuildStruct`) membawa label dan nama field berurutan; stack cuma nilainya.
         // `dict { a: 1 }` membangun dict sungguhan, bukan struct berlabel "dict".
@@ -534,8 +542,10 @@ impl Compiler {
                     if let UpvalSrc::ParentLocal(slot) = u.src { self.slot_tertangkap.insert(slot as usize); }
                 }
 
-                let arity = params.len() as u8;
+                let arity = crate::vm::compiler::arity_u8(params.len())?;
                 let mut c = Compiler::new("<closure>", arity);
+                // `fn` bersarang di fungsi penciptanya terlihat juga dari closure, seperti interpreter (AGI-20261120-03).
+                c.saudara = self.saudara.clone();
                 // Closure di dalam sebuah method masih "di dalam tipe itu": ia bisa
                 // menangkap `self` dan interpreter memang mengizinkannya menyentuh field …
                 c.chunk.tipe_self = self.chunk.tipe_self.clone();
@@ -556,7 +566,7 @@ impl Compiler {
                 let mut fn_val = VmFunction::closure("<closure>", arity, c.chunk, srcs, *is_move);
                 // Nama parameternya ikut disimpan.
                 fn_val.params = pnames.clone();
-                fn_val.arity_min = params.iter().filter(|p| p.default.is_none()).count() as u8;
+                fn_val.arity_min = crate::vm::compiler::arity_u8(params.iter().filter(|p| p.default.is_none()).count())?;
                 fn_val.variadic = params.last().map_or(false, |p| p.is_variadic);
                 let ci = self.chunk.add_constant(VmValue::Function(std::sync::Arc::new(fn_val)));
                 if kosong {
@@ -1257,14 +1267,23 @@ impl Compiler {
     }
 
     pub(crate) fn compile_assignment(&mut self, assignment: &crate::parser::AssignStmt) -> CR<()> {
+        // Jalur ke dalam `var x: T` yang belum diisi: lewat jalur umum, yang memeriksanya sesudah sisi kanan.
+        let akar_belum = assignment.targets.iter().any(|t| {
+            let mut akar = t;
+            while let Expr::Field { obj, .. } | Expr::Index { obj, .. } = akar { akar = obj; }
+            !std::ptr::eq(akar, t) && matches!(akar, Expr::Ident(n, _) if super::compiler::belum_isi(n))
+        });
+        if !akar_belum {
         if self.coba_tumbuh_di_tempat(assignment)? { return Ok(()); }
         if self.coba_ubah_di_tempat(assignment)?   { return Ok(()); }
         if self.coba_tumbuh_jalur(assignment)?     { return Ok(()); }
         if self.coba_konsumsi_jalur(assignment)?   { return Ok(()); }
         if self.coba_konsumsi_penerima(assignment)? { return Ok(()); }
+        }
         if assignment.targets.len() > 1 && assignment.values.len() == 1 && matches!(assignment.op, AssignOp::Eq) {
             return self.compile_bongkar(assignment);
         }
+        if !akar_belum {
         // `x = e` atas lokal: nilainya langsung pindah ke slotnya, tanpa lokal sementara.
         if let ([sasaran @ Expr::Ident(nama, _)], [nilai], AssignOp::Eq) =
             (assignment.targets.as_slice(), assignment.values.as_slice(), &assignment.op)
@@ -1290,6 +1309,7 @@ impl Compiler {
                 self.chunk.pulih_span(lama);
                 return hasil;
             }
+        }
         }
 
         self.begin_scope();
@@ -1379,6 +1399,18 @@ impl Compiler {
     }
 
     pub(crate) fn compile_assign_target_dalam(&mut self, target: &Expr, op: &AssignOp, rhs_slot: usize) -> CR<()> {
+        // Menulis KE DALAM `var x: T` yang belum diisi (`x.f = 1`, `x[k] = 1`) membacanya dulu: kalimat
+        // `PeriksaIsi`, seperti interpreter — dulu ``enum:belum-diisi` tidak punya field``.
+        if matches!(target, Expr::Field { .. } | Expr::Index { .. }) {
+            let mut akar = target;
+            while let Expr::Field { obj, .. } | Expr::Index { obj, .. } = akar { akar = obj; }
+            if let Expr::Ident(n, _) = akar {
+                if super::compiler::belum_isi(n) {
+                    self.compile_expr(akar)?;
+                    self.chunk.emit(OpCode::Pop);
+                }
+            }
+        }
         match target {
             Expr::Ident(name, _) => {
                 if name == "_" {

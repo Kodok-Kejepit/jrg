@@ -85,13 +85,29 @@ fn skalar(v: &VmValue) -> bool {
         | VmValue::Float(_) | VmValue::Ptr(_))
 }
 
-/// `*tempat = v` tanpa memanggil `drop_glue` kalau isi lamanya skalar (yang biasa di posisi stack VM).
+/// `*tempat = v` tanpa memanggil `drop_glue` kalau isi lamanya skalar (yang biasa di posisi stack VM); teks lama
+/// lewat `lepas` (yang milik tunggal kembali ke cadangan teks, bukan dibebaskan).
 #[inline(always)]
 pub(super) fn timpa(tempat: &mut VmValue, v: VmValue) {
     if skalar(tempat) {
         unsafe { std::ptr::write(tempat, v) }
+    } else if matches!(tempat, VmValue::Str(_)) {
+        lepas(std::mem::replace(tempat, v));
     } else {
         *tempat = v;
+    }
+}
+
+/// Melepas nilai milik VM; teks kecil milik tunggal masuk `CADANGAN_TEKS` (kotaknya dipakai ulang `VmValue::str`).
+#[inline]
+fn lepas(v: VmValue) {
+    if let VmValue::Str(a) = v {
+        if a.capacity() <= crate::vm::value::CADANGAN_TEKS_BYTE && Arc::strong_count(&a) == 1 && Arc::weak_count(&a) == 0 {
+            crate::vm::value::CADANGAN_TEKS.with(|c| {
+                let mut c = c.borrow_mut();
+                if c.len() < crate::vm::value::CADANGAN_TEKS_MAKS { c.push(a) }
+            });
+        }
     }
 }
 
@@ -406,6 +422,8 @@ pub extern "C" fn panjang(p: i64, keluar: *mut i64) -> i32 {
 pub extern "C" fn panjang_lokal(slot: i64, keluar: *mut i64) -> i32 {
     let (vm, basis) = konteks();
     let n = match vm.stack.get(basis + slot as usize) {
+        // Teks (yang tersering) tanpa dispatch `vm_len`; aturannya sama (`jumlah_karakter`).
+        Some(VmValue::Str(s)) => Ok(crate::vm::value::jumlah_karakter(s)),
         Some(VmValue::Cell(c)) => vm.vm_len(&c.lock().unwrap_or_else(|p| p.into_inner()), None),
         Some(v) => vm.vm_len(v, None),
         None => return 1,
@@ -432,6 +450,60 @@ pub extern "C" fn karakter_lokal(slot: i64, i: i64) -> i64 {
         if i < b.len() && crate::vm::value::prefiks_ascii(b, i + 1) { return b[i] as i64; }
     }
     karakter_lambat(slot, i)
+}
+
+/// Memo `karakter_memo` diisi dari teks `b` kalau kosong atau milik teks lain: prefiks ASCII, kursor di ujungnya.
+fn isi_memo(m: &mut [i64], b: &[u8]) {
+    if m[4] != 0 && m[0] == b.as_ptr() as i64 { return; }
+    let mut n = 0;
+    while n + 8 <= b.len() && u64::from_le_bytes(b[n..n + 8].try_into().unwrap()) & 0x8080_8080_8080_8080 == 0 { n += 8; }
+    while n < b.len() && b[n] < 0x80 { n += 1; }
+    m[0] = b.as_ptr() as i64;
+    m[1] = n as i64;
+    m[2] = n as i64;
+    m[3] = n as i64;
+    m[4] = 1;
+    m[5] = b.len() as i64;
+}
+
+/// `len` atas teks lokal ber-memo: mengisi memonya (dipakai `char_at` sesudahnya), panjangnya = prefiks ASCII +
+/// karakter sisanya, sama dengan `vm_len`. Selain teks: `panjang_lokal`.
+pub extern "C" fn panjang_memo(slot: i64, keluar: *mut i64, memo: *mut i64) -> i32 {
+    let (vm, basis) = konteks();
+    let Some(VmValue::Str(s)) = vm.stack.get(basis + slot as usize) else { return panjang_lokal(slot, keluar) };
+    let m = unsafe { std::slice::from_raw_parts_mut(memo, 6) };
+    isi_memo(m, s.as_bytes());
+    let n = m[1] as usize;
+    unsafe { *keluar = (n + s[n..].chars().count()) as i64 };
+    0
+}
+
+/// `char_at` atas teks lokal ber-memo (`jir::turun::karakter_memo`): `memo` = [data, prefiks ASCII, indeks dan
+/// byte kursor, sah], berlaku selama lokalnya tidak ditulis (dijaga penurunnya); kursor membuat pindaian berurutan
+/// atas teks bukan ASCII linear. −1 = galat (VM yang melapor), seperti `karakter_lokal`.
+pub extern "C" fn karakter_memo(slot: i64, i: i64, memo: *mut i64) -> i64 {
+    let (vm, basis) = konteks();
+    let m = unsafe { std::slice::from_raw_parts_mut(memo, 6) };
+    let Some(VmValue::Str(s)) = vm.stack.get(basis + slot as usize) else { return karakter_lambat(slot, i) };
+    let b = s.as_bytes();
+    isi_memo(m, b);
+    if i < 0 { return karakter_lambat(slot, i); }
+    let i = i as usize;
+    if i < m[1] as usize { return b[i] as i64; }
+    // Kursor: karakter ke-`m[2]` mulai di byte `m[3]` (di prefiks ASCII indeks = byte).
+    let (mut k, mut o) = if i >= m[2] as usize { (m[2] as usize, m[3] as usize) } else { (m[1] as usize, m[1] as usize) };
+    let t = &s[o..];
+    for c in t.chars() {
+        if k == i {
+            // Kursor sesudah karakter ini: bacaan berikutnya (`i + 1`) mulai di sana, sebaris kalau ASCII.
+            m[2] = k as i64 + 1;
+            m[3] = (o + c.len_utf8()) as i64;
+            return c as i64;
+        }
+        k += 1;
+        o += c.len_utf8();
+    }
+    -1
 }
 
 /// Sisa `karakter_lokal`: sel tangkapan, teks bukan ASCII sebelum `i`, indeks negatif (dari belakang,
@@ -711,7 +783,7 @@ pub extern "C" fn bawaan(ip: i64, jenis: *const Jenis, t: i64, argc: i64, nilai:
     // Bawaan murni (tanpa layanan khusus, bukan cetak) dengan jumlah argumen yang sah: dipanggil langsung atas
     // argumennya di stack VM, tanpa `Vec` per panggilan. Selebihnya — termasuk aritas salah, yang kalimatnya
     // lahir di `panggil_native` — lewat pintu umum.
-    if tetap_polos || polos_untuk(f, argc) {
+    if tetap_polos || polos_untuk(f, argc) || cetak_polos(vm, basis, jenis, t, argc, f) {
         for i in t - argc..t {
             if let Some(v) = nilai_skalar(jenis[i], nilai[i]) { timpa(sediakan(vm, basis, i), v); }
         }
@@ -755,10 +827,99 @@ pub extern "C" fn bawaan(ip: i64, jenis: *const Jenis, t: i64, argc: i64, nilai:
     }
 }
 
+/// `bawaan` polos yang argumennya dipinjam dari asalnya (`jir::Inst::Bawaan::sumber`): lokal (`pos << 1`) atau
+/// konstanta (`alamat | 1`). Teks dan skalar dipinjam lewat salinan bit yang tidak pernah dilepas; selebihnya disalin
+/// seperti dulu, karena bawaan boleh mengambil alih larik/peta milik tunggal lewat `Mutex`-nya (`arr::pop`).
+pub extern "C" fn bawaan_sumber(ip: i64, t: i64, argc: i64, f: i64, sumber: *const i64) -> i32 {
+    let (vm, basis) = konteks();
+    let (t, argc) = (t as usize, (argc & !BAWAAN_POLOS) as usize);
+    let sumber = unsafe { std::slice::from_raw_parts(sumber, argc) };
+    let f: crate::vm::value::VmNativeFn = unsafe { std::mem::transmute(f as usize) };
+    let pinjam = |x: i64, vm: &Vm| -> &'static VmValue {
+        // Aman: `vm` hidup selama panggilan ini dan bawaan polos tidak menyentuh stack VM.
+        if x & 1 == 1 { unsafe { &*((x & !1) as *const VmValue) } } else { unsafe { &*(&vm.stack[basis + (x >> 1) as usize] as *const VmValue) } }
+    };
+    let bisa_pinjam = |v: &VmValue| matches!(v, VmValue::Str(_) | VmValue::Int(_) | VmValue::Float(_) | VmValue::Bool(_) | VmValue::Nil | VmValue::Rune(_));
+    let mut milik: [Option<VmValue>; 4] = Default::default();
+    let mut bit: [std::mem::MaybeUninit<VmValue>; 4] = [const { std::mem::MaybeUninit::uninit() }; 4];
+    // Satu argumen yang bisa dipinjam (paling sering: `str::upper(s)`): langsung, tanpa salinan bit.
+    let satu = (argc == 1).then(|| pinjam(sumber[0], vm)).filter(|v| bisa_pinjam(v));
+    let args: &[VmValue] = match satu {
+        Some(v) => std::slice::from_ref(v),
+        None => {
+            for (k, x) in sumber.iter().enumerate() {
+                let v = pinjam(*x, vm);
+                let asal: &VmValue = match v {
+                    v if bisa_pinjam(v) => v,
+                    VmValue::Cell(c) => milik[k].insert(c.lock().unwrap_or_else(|p| p.into_inner()).clone()),
+                    v => milik[k].insert(v.clone()),
+                };
+                bit[k] = std::mem::MaybeUninit::new(unsafe { std::ptr::read(asal) });
+            }
+            unsafe { std::slice::from_raw_parts(bit.as_ptr() as *const VmValue, argc) }
+        }
+    };
+    let r = f(args).map_err(|e| crate::vm::value::perjelas_pesan_native(e, args));
+    let fr = vm.frames.last_mut().expect("bingkai terluar");
+    fr.ip = ip as usize + 1;
+    match r {
+        Ok(v) => {
+            vm.catat_hasil(&v);
+            timpa(sediakan(vm, basis, t - argc - 1), v);
+            0
+        }
+        Err(e) => {
+            let fr = vm.frames.last().expect("bingkai terluar");
+            let sp = fr.func.chunk.code.get(ip as usize).and_then(|i| (i.span != 0).then(|| fr.func.chunk.spans.get(i.span as usize).copied()).flatten());
+            GALAT.with(|g| *g.borrow_mut() = Some(crate::vm::VmError::at(e, sp)));
+            2
+        }
+    }
+}
+
 /// `str(n)` atas bulat native: posisi `p` (callee bawaan `str`) = teks desimalnya, sama dengan `bawaan_cepat`.
 pub extern "C" fn teks_bulat(p: i64, n: i64) {
     let (vm, basis) = konteks();
     timpa(sediakan(vm, basis, p as usize), VmValue::str(desimal(n)));
+}
+
+/// Kode `teks_ubah` untuk bawaan polos `f` (alamatnya, jadi alias ikut): 1 `upper`, 2 `lower`, 3 `reverse`,
+/// 4 `replace`; 0 = bukan salah satunya.
+pub(crate) fn kode_teks_ubah(f: i64) -> i64 {
+    static T: std::sync::OnceLock<[usize; 4]> = std::sync::OnceLock::new();
+    let t = T.get_or_init(|| ["str::upper", "str::lower", "str::reverse", "str::replace"].map(|n| {
+        match crate::vm::bawaan::bawaan(n) { Some(VmValue::NativeFn(f)) => f as usize, _ => 0 }
+    }));
+    t.iter().position(|&a| a != 0 && a == f as usize).map_or(0, |k| k as i64 + 1)
+}
+
+/// `bawaan_sumber` untuk `str::upper`/`lower`/`reverse`/`replace` (`kode_teks_ubah`) atas argumen teks: inti
+/// `str_ops::inti::*_ke` yang sama dengan bawaan VM-nya, ke penyangga cadangan. Bukan teks, atau galat
+/// (`replace` kegedean) = `bawaan_sumber` utuh, yang melapor seperti biasa.
+pub extern "C" fn teks_ubah(ip: i64, t: i64, argc: i64, f: i64, sumber: *const i64, kode: i64) -> i32 {
+    use crate::interpreter::builtin::str_ops::inti;
+    let (vm, basis) = konteks();
+    let n = (argc & !BAWAAN_POLOS) as usize;
+    let src = unsafe { std::slice::from_raw_parts(sumber, n) };
+    let teks = |x: i64| -> Option<&str> {
+        // Aman: seperti `bawaan_sumber` — konstanta chunk atau posisi stack yang hidup selama panggilan ini.
+        let v: &VmValue = if x & 1 == 1 { unsafe { &*((x & !1) as *const VmValue) } } else { vm.stack.get(basis + (x >> 1) as usize)? };
+        match v { VmValue::Str(s) => Some(unsafe { &*(s.as_str() as *const str) }), _ => None }
+    };
+    let h = match (kode, src) {
+        (1, [a]) => teks(*a).map(|s| VmValue::str_tulis::<()>(|o| { inti::upper_ke(s, o); Ok(()) })),
+        (2, [a]) => teks(*a).map(|s| VmValue::str_tulis::<()>(|o| { inti::lower_ke(s, o); Ok(()) })),
+        (3, [a]) => teks(*a).map(|s| VmValue::str_tulis::<()>(|o| { inti::reverse_ke(s, o); Ok(()) })),
+        (4, [a, d, k]) => match (teks(*a), teks(*d), teks(*k)) {
+            (Some(s), Some(d), Some(k)) => Some(VmValue::str_tulis(|o| inti::replace_ke(s, d, k, o).map_err(|_| ()))),
+            _ => None,
+        },
+        _ => None,
+    };
+    match h {
+        Some(Ok(v)) => { timpa(sediakan(vm, basis, t as usize - n - 1), v); 0 }
+        _ => bawaan_sumber(ip, t, argc, f, sumber),
+    }
 }
 
 /// Bit di `argc` `bawaan`: situsnya sudah diputuskan polos saat kompilasi (`bawaan_polos`).
@@ -768,6 +929,15 @@ pub const BAWAAN_POLOS: i64 = 1 << 32;
 fn polos_untuk(f: crate::vm::value::VmNativeFn, argc: usize) -> bool {
     crate::vm::info_native::info(f).is_none_or(|i| i.khusus.is_none() && !i.cetak
         && i.maks.is_none_or(|m| argc <= m) && i.min.is_none_or(|m| argc >= m))
+}
+
+/// Bawaan cetak tanpa layanan khusus, aritas sah, dan tanpa argumen yang mungkin ber-hook `to_string`
+/// (`Vm::mungkin_punya_hook`): `panggil_native` tidak akan mengubah apa pun, jadi jalur polos setara.
+fn cetak_polos(vm: &Vm, basis: usize, jenis: &[Jenis], t: usize, argc: usize, f: crate::vm::value::VmNativeFn) -> bool {
+    crate::vm::info_native::info(f).is_some_and(|i| i.cetak && i.khusus.is_none()
+        && i.maks.is_none_or(|m| argc <= m) && i.min.is_none_or(|m| argc >= m))
+        && (t - argc..t).all(|k| jenis[k].skalar()
+            || vm.stack.get(basis + k).is_none_or(|v| !Vm::mungkin_punya_hook(v)))
 }
 
 /// Situs `bawaan` atas `f` (alamat) dengan `argc` argumen yang selalu lewat jalur polos: bukan kandidat
@@ -783,19 +953,67 @@ pub fn bawaan_polos(f: i64, argc: usize) -> bool {
 /// Desimal sebuah bulat 64 bit, sama dengan `{}` atas `i128` (yang dipakai tampilan `VmValue::Int`), tanpa mesin
 /// `fmt`: digit ditulis dari belakang ke penyangga di stack.
 fn desimal(n: i64) -> String {
-    let mut b = [0u8; 20];
-    let mut i = b.len();
-    let mut x = n.unsigned_abs();
-    loop {
-        i -= 1;
-        b[i] = b'0' + (x % 10) as u8;
-        x /= 10;
-        if x == 0 { break; }
-    }
-    let mut s = String::with_capacity(b.len() - i + 1);
-    if n < 0 { s.push('-'); }
-    s.push_str(std::str::from_utf8(&b[i..]).expect("digit ASCII"));
+    let mut s = String::new();
+    tulis_desimal(&mut s, n);
     s
+}
+
+/// `desimal` yang ditulis di ujung `s` (satu definisi dengan bawaan cetak VM, `vm::bawaan::tulis_bulat`).
+fn tulis_desimal(s: &mut String, n: i64) {
+    // Aman: `tulis_bulat` cuma menambah digit ASCII dan `-`.
+    crate::vm::bawaan::tulis_bulat(unsafe { s.as_mut_vec() }, n)
+}
+
+/// `+` dengan operand kanan belum ditulis (`jir::Kanan`: 0 = `str(x)` atas bulat, 1 = konstanta teks di `x`). Kiri teks:
+/// disambung di tempat (aturan `tambah_milik`), bersama = disalin sekali; `kiri` bukan 0 = konstanta teks belum ditulis,
+/// hasil dibangun di kotak cadangan tanpa klonnya. Selain itu kanan ditulis dulu, lalu `tambah_nilai`.
+#[allow(clippy::too_many_arguments)]
+pub extern "C" fn tambah_kanan(ip: i64, jenis: *const Jenis, t: i64, nilai: *const i64, kode: i64, x: i64, kiri: i64) -> i32 {
+    let (vm, basis) = konteks();
+    let p = t as usize;
+    let kanan = || if kode == 0 { None } else { Some(unsafe { &*(x as *const VmValue) }) };
+    if kiri != 0 {
+        let VmValue::Str(a) = (unsafe { &*(kiri as *const VmValue) }) else { unreachable!("kiri konstanta teks") };
+        let v = VmValue::str_tulis::<()>(|s| {
+            s.push_str(a);
+            match kanan() {
+                None => tulis_desimal(s, x),
+                Some(VmValue::Str(k)) => s.push_str(k),
+                Some(_) => unreachable!("konstanta kanan selalu teks (`kanan_teks`)"),
+            }
+            Ok(())
+        });
+        let Ok(v) = v else { unreachable!() };
+        timpa(sediakan(vm, basis, p - 2), v);
+        if let Some(v) = vm.stack.get_mut(basis + p - 1) { if !skalar(v) { *v = VmValue::Nil; } }
+        return 0;
+    }
+    if let Some(VmValue::Str(a)) = vm.stack.get_mut(basis + p - 2) {
+        let tulis = |s: &mut String| match kanan() {
+            None => tulis_desimal(s, x),
+            Some(VmValue::Str(k)) => s.push_str(k),
+            Some(_) => unreachable!("konstanta kanan selalu teks (`kanan_teks`)"),
+        };
+        match crate::vm::value::tunggal(a) {
+            Some(s) => tulis(s),
+            None => {
+                // Kotak dan buffer cadangan dipakai ulang kalau ada (isinya dikosongkan, kapasitasnya tetap).
+                let mut baru = crate::vm::value::CADANGAN_TEKS.with(|c| c.borrow_mut().pop())
+                    .unwrap_or_else(|| Arc::new(String::with_capacity(a.len() * 2 + 24)));
+                let s = crate::vm::value::tunggal(&mut baru).expect("cadangan teks milik tunggal");
+                s.clear();
+                s.push_str(a);
+                tulis(s);
+                *a = baru;
+            }
+        }
+        // Posisi kanan dulu dilepas `tambah_nilai`: isi lamanya tidak boleh menahan teks lain.
+        if let Some(v) = vm.stack.get_mut(basis + p - 1) { if !skalar(v) { *v = VmValue::Nil; } }
+        return 0;
+    }
+    let v = match kanan() { None => VmValue::str(desimal(x)), Some(k) => k.clone() };
+    timpa(sediakan(vm, basis, p - 1), v);
+    tambah_nilai(ip, jenis, t, nilai)
 }
 
 /// Bawaan yang dijawab di tempat, tanpa larik argumen dan jembatan nilai; `None` = jalur umum (yang juga
@@ -988,6 +1206,9 @@ pub struct SitusPola {
     /// Pola berkualifikasi (`E::V`): alamat nama internnya. Nilai enum dengan alamat lain pasti tidak cocok —
     /// galat jumlah sub-pola cuma mungkin kalau tipe DAN varian sama (`cocok_enum`). 0 = tanpa kualifikasi.
     nama: usize,
+    /// Jumlah sub-pola kalau 2 ke atas, selain itu 0: hasil `Ok(true)` yang ditembolok cuma berlaku untuk payload
+    /// tuple sepanjang ini — panjang lain galat (AGI-20261119-14; dulu dijawab dari tembolok).
+    jumlah: usize,
     // Delapan: situs `CekEnum` melihat semua varian enum-nya, bukan cuma yang dicocokkannya.
     tembolok: [std::sync::atomic::AtomicUsize; 8],
 }
@@ -995,14 +1216,18 @@ pub struct SitusPola {
 impl SitusPola {
     /// Hidup selama kode yang memakainya (kode JIT tidak pernah dibebaskan).
     pub fn bocor(desc: &VmValue) -> &'static SitusPola {
-        let nama = match desc {
-            VmValue::Tuple(d) => match &d.lock().unwrap_or_else(|p| p.into_inner())[..] {
-                [VmValue::Str(t), VmValue::Str(v), ..] => crate::vm::value::NamaVarian::intern(t, v) as *const _ as usize,
-                _ => 0,
-            },
-            _ => 0,
+        let (nama, jumlah) = match desc {
+            VmValue::Tuple(d) => {
+                let d = d.lock().unwrap_or_else(|p| p.into_inner());
+                let nama = match &d[..] {
+                    [VmValue::Str(t), VmValue::Str(v), ..] => crate::vm::value::NamaVarian::intern(t, v) as *const _ as usize,
+                    _ => 0,
+                };
+                (nama, match d.get(3) { Some(VmValue::Int(n)) if *n >= 2 => *n as usize, _ => 0 })
+            }
+            _ => (0, 0),
         };
-        Box::leak(Box::new(SitusPola { desc, nama, tembolok: Default::default() }))
+        Box::leak(Box::new(SitusPola { desc, nama, jumlah, tembolok: Default::default() }))
     }
 
     /// Pola berkualifikasi atas enum yang alamat namanya lain: pasti tidak cocok (`cocok` memeriksa hal yang
@@ -1020,6 +1245,12 @@ impl SitusPola {
         crate::vm::cocok_enum_bagian(unsafe { &*self.desc }, &nama.tipe, &nama.varian, payload.map(|n| move || n))
     }
 
+    /// Payload `v` tuple sepanjang `jumlah` sub-pola situs ini.
+    #[inline]
+    fn panjang_sama(&self, v: &VmValue) -> bool {
+        matches!(v.bagian_enum(), Some((_, _, Some(VmValue::Tuple(t)))) if t.lock().unwrap_or_else(|p| p.into_inner()).len() == self.jumlah)
+    }
+
     #[inline(always)]
     fn cocok(&self, v: &VmValue) -> Result<bool, String> {
         use std::sync::atomic::Ordering::{Acquire, Relaxed, Release};
@@ -1035,7 +1266,10 @@ impl SitusPola {
             if self.nama != 0 && k & !2 != self.nama { return Ok(false); }
             for e in &self.tembolok {
                 let isi = e.load(Acquire);
-                if isi & !1 == k { return Ok(isi & 1 == 1); }
+                if isi & !1 == k {
+                    if isi & 1 == 0 || self.jumlah == 0 || self.panjang_sama(v) { return Ok(isi & 1 == 1); }
+                    break;
+                }
             }
         }
         let hasil = crate::vm::cocok_enum(v, unsafe { &*self.desc })?;
@@ -1092,15 +1326,15 @@ impl RantaiPola {
 
 /// Tabel varian satu fungsi JIR (bayangan varian, JIR-3b): penanda = indeks. `konst` = alamat konstanta chunk varian
 /// tanpa payload (disalin, bukan dibangun ulang), 0 kalau tidak ada. Ditambah saat kompilasi, dibaca saat jalan.
-/// Entri: nama, jumlah isi payload, konstanta, dan bit slot payload yang pecahan (`apung`).
-pub struct TabelVarian(pub std::sync::RwLock<Vec<(&'static crate::vm::value::NamaVarian, Option<usize>, usize, u64)>>);
+/// Entri: nama, jumlah isi, konstanta, bit slot pecahan (`apung`), dan alamat `SitusBangun` kalau penandanya STRUCT (0 = varian).
+pub struct TabelVarian(pub std::sync::RwLock<Vec<(&'static crate::vm::value::NamaVarian, Option<usize>, usize, u64, usize)>>);
 
 /// Varian berbayangan di posisi `pos` yang isi stack VM-nya basi (penanda `tag` di bit `basi`) ditulis dari
 /// penanda dan payload-nya (`isi`, bit `pecahan` = isi pecahan; bit 63 = cuma payload tuple-nya); penanda lain =
 /// isinya sudah benar.
 pub extern "C" fn wujud_varian(pos: i64, tabel: *const TabelVarian, tag: i64, basi: i64, pecahan: i64, isi: *const i64) {
     if (basi as u64 >> tag) & 1 == 0 { return; }
-    let (nama, payload, konst, apung) = unsafe { &*tabel }.0.read().unwrap_or_else(|p| p.into_inner())[tag as usize];
+    let (nama, payload, konst, apung, struktur) = unsafe { &*tabel }.0.read().unwrap_or_else(|p| p.into_inner())[tag as usize];
     // Jenis tiap isi milik variannya (tabel); `pecahan` cuma membawa bit 63 (payload tuple saja).
     let _ = pecahan & !(1 << 63);
     let skalar = |k: usize| {
@@ -1109,6 +1343,24 @@ pub extern "C" fn wujud_varian(pos: i64, tabel: *const TabelVarian, tag: i64, ba
     };
     let v = if pecahan < 0 {
         VmValue::tuple((0..payload.unwrap_or(0)).map(skalar).collect())
+    } else if struktur != 0 {
+        // Struct berbayangan: dibangun dari isi field-nya, urut bentuknya (`SitusBangun::Struktur`).
+        let (SitusBangun::Struktur(label, bentuk) | SitusBangun::StrukturUlang(label, bentuk)) = (unsafe { &*(struktur as *const SitusBangun) })
+            else { unreachable!("tabel menyimpan alamat situs struct") };
+        let n = payload.unwrap_or(0);
+        // Struct basi dari wujud sebelumnya masih di slot dan tak dibagi: isinya ditimpa di tempat, tanpa alokasi.
+        let (vm, basis) = konteks();
+        if let Some(VmValue::Map(m)) = vm.stack.get_mut(basis + pos as usize) {
+            let sama = matches!((&m.label, label), (crate::vm::value::Label::Struct(a), crate::vm::value::Label::Struct(b)) if Arc::ptr_eq(a, b) || a == b);
+            if let (true, Some(crate::vm::peta::IsiPeta::Rapat { bentuk: b, nilai })) = (sama, crate::vm::value::Peta::isi_tunggal(m)) {
+                if Arc::ptr_eq(b, bentuk) && nilai.len() == n {
+                    for (k, x) in nilai.iter_mut().enumerate() { *x = skalar(k); }
+                    return;
+                }
+            }
+        }
+        let isi: Vec<VmValue> = (0..n).map(skalar).collect();
+        VmValue::Map(crate::vm::value::Peta::struktur_arc(label.clone(), Arc::clone(bentuk), isi))
     } else if konst != 0 { unsafe { &*(konst as *const VmValue) }.clone() } else {
         VmValue::varian_nama(nama, match payload {
             None => None,
@@ -1118,6 +1370,37 @@ pub extern "C" fn wujud_varian(pos: i64, tabel: *const TabelVarian, tag: i64, ba
     };
     let (vm, basis) = konteks();
     *sediakan(vm, basis, pos as usize) = v;
+}
+
+/// Field ke-`k` lokal `slot`, kalau lokal itu struct berbentuk `situs` (label DAN bentuk sama) dan field-nya bulat
+/// (`pecahan` = 0) atau pecahan (`pecahan` = 1) yang muat: bit-nya ditulis ke `keluar`. 0 = berhasil, 1 = bukan (deopt).
+/// Dipakai di tepi masuk loop untuk membuka struct VM jadi bayangan (`bangun::buka_untuk_tepi`).
+pub extern "C" fn buka_struktur(slot: i64, situs: *const SitusBangun, k: i64, pecahan: i64, keluar: *mut i64) -> i32 {
+    let (vm, basis) = konteks();
+    let (SitusBangun::Struktur(label, bentuk) | SitusBangun::StrukturUlang(label, bentuk)) = (unsafe { &*situs }) else { return 1 };
+    let Some(VmValue::Map(m)) = vm.stack.get_mut(basis + slot as usize) else { return 1 };
+    let sama = match (&m.label, label) {
+        (crate::vm::value::Label::Struct(a), crate::vm::value::Label::Struct(b)) => Arc::ptr_eq(a, b) || a == b,
+        _ => false,
+    };
+    if !sama { return 1; }
+    let ambil = |isi: &crate::vm::peta::IsiPeta| -> Option<i64> {
+        let crate::vm::peta::IsiPeta::Rapat { bentuk: b, nilai } = isi else { return None };
+        if !Arc::ptr_eq(b, bentuk) { return None; }
+        match (nilai.get(k as usize)?, pecahan) {
+            (VmValue::Int(n), 0) => i64::try_from(*n).ok(),
+            (VmValue::Float(x), 1) => Some(x.to_bits() as i64),
+            _ => None,
+        }
+    };
+    let n = match crate::vm::value::Peta::isi_tunggal(m) {
+        Some(isi) => ambil(isi),
+        None => ambil(&m.lock().unwrap_or_else(|p| p.into_inner())),
+    };
+    match n {
+        Some(n) => { unsafe { *keluar = n }; 0 }
+        None => 1,
+    }
 }
 
 /// Rantai lengan atas lokal `slot`: indeks lengan pertama yang cocok, banyaknya lengan kalau tidak ada,
@@ -1244,11 +1527,12 @@ impl SitusField {
         let p = Arc::as_ptr(bentuk) as *mut crate::vm::peta::Bentuk;
         if self.bentuk.load(Acquire) == p { return nilai.get(self.indeks.load(Relaxed)); }
         let i = bentuk.posisi(nama)?;
+        // Di bawah `PASANG`: indeks dua bentuk yang dipasang serentak tidak bercampur (AGI-20261119-14).
         if self.bentuk.load(Relaxed).is_null() {
-            self.indeks.store(i, Relaxed);
-            let kuat = Arc::into_raw(bentuk.clone()) as *mut crate::vm::peta::Bentuk;
-            if self.bentuk.compare_exchange(std::ptr::null_mut(), kuat, Release, Relaxed).is_err() {
-                unsafe { drop(Arc::from_raw(kuat)) }
+            let _g = PASANG.lock().unwrap_or_else(|p| p.into_inner());
+            if self.bentuk.load(Relaxed).is_null() {
+                self.indeks.store(i, Relaxed);
+                self.bentuk.store(Arc::into_raw(bentuk.clone()) as *mut crate::vm::peta::Bentuk, Release);
             }
         }
         nilai.get(i)
@@ -1363,14 +1647,13 @@ impl SitusBanyak {
         let p = Arc::as_ptr(bentuk) as *mut crate::vm::peta::Bentuk;
         if self.bentuk.load(Acquire) != p {
             if !self.bentuk.load(Relaxed).is_null() { return None; }
-            for (s, i) in self.situs.iter().zip(self.indeks.iter()) {
-                i.store(bentuk.posisi(unsafe { &*s.nama }.as_str())?, Relaxed);
-            }
-            let kuat = Arc::into_raw(bentuk.clone()) as *mut crate::vm::peta::Bentuk;
-            if self.bentuk.compare_exchange(std::ptr::null_mut(), kuat, Release, Relaxed).is_err() {
-                unsafe { drop(Arc::from_raw(kuat)) }
-                return None;
-            }
+            // Satu pemasang sekaligus (`PASANG`), indeks dihitung dulu: bentuk lain tidak menimpanya (AGI-20261119-14).
+            let indeks: Option<Vec<usize>> = self.situs.iter().map(|s| bentuk.posisi(unsafe { &*s.nama }.as_str())).collect();
+            let indeks = indeks?;
+            let _g = PASANG.lock().unwrap_or_else(|p| p.into_inner());
+            if !self.bentuk.load(Relaxed).is_null() { return None; }
+            for (i, x) in self.indeks.iter().zip(indeks) { i.store(x, Relaxed); }
+            self.bentuk.store(Arc::into_raw(bentuk.clone()) as *mut crate::vm::peta::Bentuk, Release);
         }
         let mut bit = 0i64;
         if self.pecahan {
@@ -1617,6 +1900,8 @@ pub extern "C" fn buang(p: i64) {
     let (vm, basis) = konteks();
     let Some(v) = vm.stack.get_mut(basis + p as usize) else { return };
     if skalar(v) { return unsafe { std::ptr::write(v, VmValue::Nil) }; }
+    // Teks kecil milik tunggal: kotaknya disimpan untuk teks berikutnya (`VmValue::str`, `tambah_kanan`).
+    if matches!(v, VmValue::Str(_)) { return lepas(std::mem::replace(v, VmValue::Nil)); }
     // Struct milik tunggal berisi skalar: disimpan untuk `bangun` berikutnya, bukan dibebaskan.
     if let VmValue::Map(m) = v {
         if matches!(m.label, crate::vm::value::Label::Struct(_)) && matches!(crate::vm::value::Peta::isi_tunggal(m),
@@ -1678,6 +1963,13 @@ fn norm_indeks(i: i64, n: usize) -> Option<usize> {
     // Panjang larik selalu di bawah `i64::MAX`, jadi `i + n` untuk `i` negatif tidak meluap.
     let j = if i < 0 { i + n as i64 } else { i };
     ((j as u64) < n as u64).then_some(j as usize)
+}
+
+/// Pindai larik berpenanda nol lalu pasang penanda jenis isinya (`Larik::tandai_jenis`). `larik` dari kode JIT:
+/// penyimpanan milik tunggal yang sedang dipakai bingkai ini, jadi tidak ada pemegang lain.
+pub extern "C" fn tandai_larik(larik: *mut crate::vm::value::Larik) -> i64 {
+    // SAFETY: alamat `Larik` di `Arc<Mutex<..>>` yang hitungan kuat dan lemahnya baru diperiksa 1.
+    unsafe { (*larik).tandai_jenis() as i64 }
 }
 
 /// Alamat VM dan basis bingkai ini untuk jalur sebaris (`jit::tata_letak`): dibaca sekali di pintu masuk fungsi,

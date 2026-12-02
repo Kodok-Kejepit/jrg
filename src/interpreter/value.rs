@@ -367,7 +367,7 @@ impl fmt::Display for Value {
 // Result<T, E> / Option<T> construction helpers
 
 /// `str * n` — aturan pengulangan string, satu definisi untuk semua backend.
-pub const MAKS_ELEMEN: i128 = 16 * 1024 * 1024;
+pub const MAKS_ELEMEN: i128 = crate::canvas::inti::MAKS_ELEMEN;
 
 /// Periksa sebuah permintaan alokasi SEBELUM alokasinya terjadi.
 pub fn cek_batas_elemen(nama: &str, n: i128) -> Result<(), String> {
@@ -779,9 +779,7 @@ pub fn pesan_len_tak_bisa(tipe: &str) -> String {
 
 /// Bentuk path atas method ber-`self` (`P::tambah(p, 4)`) dipanggil dengan
 /// penerima bertipe lain.
-pub fn pesan_arg_harus_array(fname: &str, ke: usize, dapat: &str) -> String {
-    format!("{}: argumen ke-{} harus array, dapat `{}`", fname, ke, dapat)
-}
+pub use crate::kalimat_inti::pesan_arg_harus_array;
 
 /// Satu kalimat untuk "argumen ini harus teks", dipakai argumen PERTAMA
 /// seluruh `str::` dan argumen POLA-nya, di dua mesin. `peran` menyebut
@@ -810,6 +808,19 @@ pub fn pesan_kapasitas_chan(negatif: Option<i128>, tipe: &str) -> String {
     match negatif {
         Some(n) => format!("Chan::new: kapasitas tidak boleh negatif, dapat {}", n),
         None => format!("Chan::new: kapasitas harus int >= 0, dapat `{}`", tipe),
+    }
+}
+
+/// Kapasitas channel dari bulat `n` atau nilai bertipe `tipe` — satu aturan, dua mesin. `batas`: `Chan::new`
+/// memakai batas elemen; `make_chan` tidak, antreannya tumbuh bertahap (kapasitas raksasa sah, menjenuh).
+pub fn kapasitas_chan(n: Option<i128>, tipe: &str, batas: bool) -> Result<usize, String> {
+    match n {
+        Some(n) if n >= 0 => {
+            if batas { cek_batas_elemen("Chan::new", n)?; }
+            Ok(usize::try_from(n).unwrap_or(usize::MAX))
+        }
+        Some(n) => Err(pesan_kapasitas_chan(Some(n), "int")),
+        None => Err(pesan_kapasitas_chan(None, tipe)),
     }
 }
 
@@ -1417,6 +1428,25 @@ pub fn pesan_hof_method_argumen(method: &str, diberi: usize) -> String {
     format!("method `{}` butuh {} argumen {}, dapat {}", method, n, bentuk, diberi)
 }
 
+/// Bulat lawan pecahan TEPAT, tanpa `as f64` yang membulatkan di atas 2^53 (AGI-20261202-03): `None` cuma untuk NaN.
+pub fn banding_bulat_pecahan(i: i128, f: f64) -> Option<std::cmp::Ordering> {
+    use std::cmp::Ordering;
+    if f.is_nan() { return None; }
+    const BATAS: f64 = 170141183460469231731687303715884105728.0; // 2^127
+    if f >= BATAS { return Some(Ordering::Less); }
+    if f < -BATAS { return Some(Ordering::Greater); }
+    let t = f.trunc();
+    let ti = t as i128;
+    if i != ti { return Some(i.cmp(&ti)); }
+    // Bagian bulatnya sama: pecahan sisanya yang memutuskan.
+    Some(0.0f64.partial_cmp(&(f - t)).unwrap_or(Ordering::Equal))
+}
+
+/// `spawn |x| { .. }` dengan `x` yang belum ada: satu kalimat untuk interpreter dan LLVM (AGI-20261202-01).
+pub fn pesan_spawn_tangkap_tak_ada(nama: &str) -> String {
+    format!("`spawn |{}|`: `{}` belum ada di sini — daftar di antara `|..|` menyebut nilai yang DITANGKAP", nama, nama)
+}
+
 /// Memanggil nilai yang bukan fungsi. Menyebut TIPE, bukan isi: pesannya tidak boleh
 /// tumbuh bersama datanya, dan tidak menyebut `(...)` yang tidak selalu ditulis.
 pub fn pesan_bukan_fungsi(tipe: &str) -> String {
@@ -1478,9 +1508,7 @@ pub fn pesan_pembanding_bukan_angka(tipe: &str) -> String {
 
 /// Pesan untuk urutan yang memuat NaN: ia tidak punya urutan terhadap apa pun,
 /// jadi "median"/"persentil" dari data begitu tidak berarti apa-apa.
-pub fn pesan_nan_tak_terurut(nama: &str) -> String {
-    format!("{}: array mengandung NaN, urutannya tidak terdefinisi", nama)
-}
+pub use crate::kalimat_inti::pesan_nan_tak_terurut;
 
 pub fn pesan_koleksi_kosong(nama: &str, apa: &str) -> String {
     format!("{}: array kosong tidak punya {}", nama, apa)
@@ -1582,6 +1610,12 @@ pub fn pesan_path_tak_dikenal_plus(
     path: &str, saran: Option<&str>, di_tempat_lain: &[String],
     ekor_ada_telanjang: bool,
 ) -> String {
+    // `asli::` ada, tapi cuma di kernel `--bebas`: satu kalimat untuk ketiga mesin.
+    if let Some(n) = path.strip_prefix("asli::") {
+        if crate::llvm::codegen_asli::NAMA_ASLI.iter().any(|(m, _)| *m == n) {
+            return crate::llvm::codegen_asli::pesan_bukan_bebas(n);
+        }
+    }
     // Ejaan yang mirip DIDAHULUKAN kalau ada: `jawa::free` salah di bagian
     // NAMESPACE-nya, dan `jawir::free` menjawab persis itu.
     if let Some((ns, ekor)) = path.rsplit_once("::") {

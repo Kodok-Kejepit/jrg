@@ -214,13 +214,14 @@ fn kerja_di_dalam_goroutine_ikut_terhitung() {
         baris_fungsi(&interp), baris_fungsi(&vm),
         "himpunan fungsi berbeda antar-backend untuk program bergoroutine"
     );
-    // Dengan beberapa utas, self-time WAJAR melebihi waktu dinding — dan
-    // labelnya harus berubah jadi `paralel`, bukan `terukur` yang lewat
-    // 100% dan terbaca seperti kesalahan.
+    // Dengan beberapa utas, self-time BISA melebihi waktu dinding — saat itu labelnya `paralel`, bukan `terukur`
+    // yang lewat 100%. Goroutine-nya tidak dijamin tumpang tindih (runner CI 2 inti), jadi yang diuji sifatnya.
     for (nama, keluaran) in [("interp", &interp), ("vm", &vm)] {
+        let persen = keluaran.split("terukur ").nth(1)
+            .and_then(|r| r.split('%').next()).and_then(|x| x.trim().parse::<f64>().ok());
         assert!(
-            keluaran.contains("paralel"),
-            "{}: program berutas banyak masih memakai label `terukur`:\n{}", nama, keluaran
+            keluaran.contains("paralel") || persen.is_some_and(|p| p <= 100.0),
+            "{}: label `terukur` lewat 100% (harusnya `paralel`):\n{}", nama, keluaran
         );
     }
 }

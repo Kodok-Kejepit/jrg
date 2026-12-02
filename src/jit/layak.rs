@@ -743,6 +743,8 @@ fn langkah(
         for (p, j) in s.iter_mut().enumerate() {
             if let Jenis::Konst(_) = *j { r.wujud[ip].push((p, *j)); *j = Jenis::Nilai; }
         }
+        // Urut posisi: fusi yang membaca tulisan terakhir (`sumber_argumen`, `kanan_teks`) mengharapkannya urut.
+        r.wujud[ip].sort_by_key(|w| w.0);
     }
     // Konstanta maya dimuat dari lokal atau disimpan ke lokal yang bukan milik VM: cuma jenisnya yang berpindah.
     {
@@ -886,7 +888,7 @@ fn boleh_lewat_konst(f: &VmFunction, ip: usize, s: &[Jenis]) -> bool {
         | OpCode::Ge | OpCode::Eq | OpCode::Ne | OpCode::BitAnd | OpCode::BitOr | OpCode::BitXor | OpCode::AndNot
         | OpCode::Shl | OpCode::Shr => bebas(2),
         OpCode::Neg | OpCode::Not | OpCode::BitNot | OpCode::KeBool | OpCode::JumpFalse | OpCode::JumpTrue
-        | OpCode::JumpFalseKeep | OpCode::JumpTrueKeep | OpCode::BuildEnum => bebas(1),
+        | OpCode::JumpFalseKeep | OpCode::JumpTrueKeep | OpCode::BuildEnum | OpCode::GetField => bebas(1),
         OpCode::BuildTuple | OpCode::BuildArray => bebas(a),
         // Penulisan ke lokal maya menimpanya (isinya di stack VM basi, dilepas biasa); ke lokal VM dari maya: diwujudkan.
         OpCode::StoreLocal | OpCode::SimpanBuang => a < t && (bebas(1) && (!konst(&s[a]) || s[t - 1].di_vm())
@@ -1195,7 +1197,7 @@ fn langkah_lambat(
         OpCode::Const | OpCode::Unit => {
             let j = match (ins.op, f.chunk.constants.get(a)?) {
                 (OpCode::Const, VmValue::NativeFn(g)) => bungkus(*g).map_or(Bawaan(a as u32), |k| Bungkus(k, a as u32)),
-                (OpCode::Const, v) if v.bagian_enum().is_some_and(|(_, _, p)| p.is_none()) => Konst(a as u32),
+                (OpCode::Const, v) if v.bagian_enum().is_some_and(|(_, _, p)| p.is_none()) || matches!(v, VmValue::Str(_)) => Konst(a as u32),
                 _ => Nilai,
             };
             s.push(j);

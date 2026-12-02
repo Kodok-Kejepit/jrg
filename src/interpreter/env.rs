@@ -182,6 +182,18 @@ impl Env {
 
     /// Ambil sel bersama untuk `name`, mempromosikan binding-nya dari `Plain`
     /// jadi `Shared` kalau perlu.
+    /// Tiap binding bersama (sel tangkapan closure) jadi nilai biasa berisi salinannya — untuk `spawn`.
+    pub fn lepas_sel(&mut self) {
+        for scope in self.scopes.iter_mut() {
+            for b in scope.values_mut() {
+                if let Binding::Shared(cell) = b {
+                    let nilai = cell.lock().unwrap_or_else(|p| p.into_inner()).clone();
+                    *b = Binding::Plain(nilai);
+                }
+            }
+        }
+    }
+
     pub fn capture_salinan(&mut self, name: &str) -> Option<std::sync::Arc<std::sync::Mutex<Value>>> {
         for scope in self.scopes.iter().rev() {
             if let Some(b) = scope.get(name) {

@@ -95,6 +95,14 @@ fn periksa_berkas(f: &Path, jalur: &[PathBuf], entri: bool, berkas_uji: bool) ->
             (anotasi tidak mengubah nilai), dan ditolak `--emit-llvm`", n), Some(span),
             &format!("tulis `{}.0`", n));
     }
+    for span in sql_dari_sambungan(&token) {
+        peringatan("SQL ini disusun dari data lewat `+` atau templat — isi dari luar bisa jadi pernyataan SQL".into(),
+            Some(span), "tulis `?` di SQL-nya dan serahkan nilainya sebagai daftar parameter");
+    }
+    for span in perintah_lewat_shell(&token) {
+        peringatan("teks perintah dijalankan lewat shell `-c` — tanda baca di dalam datanya jadi perintah".into(),
+            Some(span), "serahkan program dan argumennya terpisah: `proses::jalankan(\"prog\", [a, b])`");
+    }
     if berkas_uji && crate::uji::daftar_uji(&ast).is_empty() {
         peringatan(format!("{} tidak punya satu pun fungsi uji", f.display()), None,
             "`jrgm test` cuma menjalankan fungsi yang namanya diawali `test_` atau `uji_`");
@@ -131,4 +139,63 @@ fn sebutan(t: &[Token], nama: &str) -> usize {
 fn span_deklarasi(t: &[Token], nama: &str) -> Option<Span> {
     t.windows(2).find(|w| w[0].kind == TokenKind::KwFn && matches!(&w[1].kind, TokenKind::Ident(n) if n == nama))
         .map(|w| w[1].span)
+}
+
+/// Argumen ke-`ke` (dari 0) panggilan yang kurung bukanya di `buka`: rentang token, berhenti di koma kedalaman nol.
+fn argumen(t: &[Token], buka: usize, ke: usize) -> Option<(usize, usize)> {
+    let (mut dalam, mut i, mut n, mut awal) = (0i32, buka + 1, 0, buka + 1);
+    while i < t.len() {
+        match &t[i].kind {
+            TokenKind::LParen | TokenKind::LBracket | TokenKind::LBrace => dalam += 1,
+            TokenKind::RParen | TokenKind::RBracket | TokenKind::RBrace if dalam == 0 =>
+                return (n == ke).then_some((awal, i)),
+            TokenKind::RParen | TokenKind::RBracket | TokenKind::RBrace => dalam -= 1,
+            TokenKind::Comma if dalam == 0 => {
+                if n == ke { return Some((awal, i)); }
+                n += 1;
+                awal = i + 1;
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    None
+}
+
+/// `ns::nama(`: indeks kurung bukanya.
+fn panggilan<'a>(t: &'a [Token], ns: &'a str, nama: &'a [&'a str]) -> impl Iterator<Item = usize> + 'a {
+    (0..t.len().saturating_sub(3)).filter(move |&i| matches!(&t[i].kind, TokenKind::Ident(n) if n == ns)
+        && t[i + 1].kind == TokenKind::ColonColon
+        && matches!(&t[i + 2].kind, TokenKind::Ident(n) if nama.contains(&n.as_str()))
+        && t[i + 3].kind == TokenKind::LParen).map(|i| i + 3)
+}
+
+fn teks_literal(k: &TokenKind) -> Option<&str> {
+    match k { TokenKind::StringLit(s) | TokenKind::RawStringLit(s) => Some(s), _ => None }
+}
+
+/// `dok::db_exec/db_query(db, sql, ..)` yang SQL-nya disambung dengan `+` dari selain literal, atau templat berisi `${}`.
+fn sql_dari_sambungan(t: &[Token]) -> Vec<Span> {
+    panggilan(t, "dok", &["db_exec", "db_query"]).filter_map(|b| {
+        let (a, z) = argumen(t, b, 1)?;
+        let isi = &t[a..z];
+        let sambung = isi.iter().any(|x| x.kind == TokenKind::Plus)
+            && isi.iter().any(|x| teks_literal(&x.kind).is_none() && x.kind != TokenKind::Plus);
+        let templat = isi.iter().any(|x| x.kind == TokenKind::TemplateInterpStart);
+        (sambung || templat).then(|| t[a].span)
+    }).collect()
+}
+
+/// `proses::jalankan/keluaran/mulai("sh", ["-c", teks])` dengan teks yang bukan satu literal.
+fn perintah_lewat_shell(t: &[Token]) -> Vec<Span> {
+    const SHELL: &[&str] = &["sh", "bash", "zsh", "dash", "/bin/sh", "/bin/bash", "/usr/bin/sh", "/usr/bin/bash"];
+    panggilan(t, "proses", &["jalankan", "keluaran", "mulai"]).filter_map(|b| {
+        let (a, z) = argumen(t, b, 0)?;
+        if z != a + 1 || !teks_literal(&t[a].kind).is_some_and(|p| SHELL.contains(&p)) { return None; }
+        let (a2, _) = argumen(t, b, 1)?;
+        if t.get(a2)?.kind != TokenKind::LBracket || teks_literal(&t.get(a2 + 1)?.kind) != Some("-c") { return None; }
+        if t.get(a2 + 2)?.kind != TokenKind::Comma { return None; }
+        let (c, d) = argumen(t, a2, 1)?;
+        (!(d == c + 1 && teks_literal(&t[c].kind).is_some())).then(|| t[c].span)
+    }).collect()
 }

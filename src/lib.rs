@@ -9,7 +9,20 @@ pub mod ruang_tipe;
 pub mod hash_cepat;
 pub mod json_inti;
 pub mod kutip_inti;
+pub mod kripto_inti;
+pub mod kripto_cepat;
 pub mod kompres;
+pub mod saran_inti;
+pub mod nilai_k;
+pub mod kalimat_inti;
+pub mod numerik_inti;
+pub mod teks_inti;
+pub mod semver_inti;
+pub mod gzip_inti;
+pub mod xml_inti;
+pub mod url_inti;
+pub mod toml_inti;
+pub mod form_inti;
 pub mod diag;
 pub mod host;
 pub mod pipa;
@@ -30,6 +43,7 @@ pub mod jit;
 /// Backend ketiga: lowering AST ke LLVM IR, lalu native lewat `clang`.
 pub mod llvm;
 pub mod wasm;
+pub mod bebas;
 
 /// Bahasa pesan JRG (Indonesia/Inggris) dan penerjemah pesan di pintu keluar.
 pub mod terjemah;

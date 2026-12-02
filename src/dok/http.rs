@@ -77,20 +77,10 @@ pub fn pesan_handler_route(nama: &str, ke: usize, dapat: &str) -> String {
 
 // ─── URL encode/decode ──────────────────────────────────────────────────
 
-fn url_encode_str(s: &str) -> String {
-    let mut out = String::new();
-    for b in s.bytes() {
-        match b {
-            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => out.push(b as char),
-            b' ' => out.push('+'),
-            _ => { out.push('%'); out.push_str(&format!("{:02X}", b)); }
-        }
-    }
-    out
-}
+use crate::teks_inti::url_encode as url_encode_str;
 
 /// `%XX` dan `+` sebagai teks; `None` kalau byte hasilnya bukan UTF-8 sah.
-pub(crate) fn url_decode_teks(s: &str) -> Option<String> { String::from_utf8(url_decode_byte(s)).ok() }
+pub(crate) use crate::teks_inti::url_decode_teks;
 
 /// Teks atau `nil` untuk sebuah badan, dan array byte-nya kalau ia bukan teks: tepat satu
 /// dari dua nilai ini terisi, supaya byte biner tidak pernah sampai sebagai teks rusak.
@@ -115,25 +105,6 @@ pub(crate) fn pisah_jawaban(resp: &[u8]) -> Result<(String, Vec<u8>), String> {
         k.trim().eq_ignore_ascii_case("transfer-encoding") && v.to_ascii_lowercase().contains("chunked")));
     if berpotongan { return Ok((kepala, super::klien::urai_berpotongan(badan)?)); }
     Ok((kepala, badan.to_vec()))
-}
-
-fn url_decode_byte(s: &str) -> Vec<u8> {
-    let bytes = s.as_bytes();
-    let mut out = Vec::new();
-    let mut i = 0;
-    while i < bytes.len() {
-        match bytes[i] {
-            b'%' if i + 2 < bytes.len() => {
-                if let Ok(hex) = std::str::from_utf8(&bytes[i + 1..i + 3]) {
-                    if let Ok(b) = u8::from_str_radix(hex, 16) { out.push(b); i += 3; continue; }
-                }
-                out.push(bytes[i]); i += 1;
-            }
-            b'+' => { out.push(b' '); i += 1; }
-            b => { out.push(b); i += 1; }
-        }
-    }
-    out
 }
 
 pub fn url_encode(args: &[Value]) -> Result<Value, String> {
@@ -718,8 +689,11 @@ fn parse_request_dgn<R: BufRead>(reader: &mut R, hitung: &'static AtomicUsize, b
         Some((p, q)) => (p.to_string(), q.to_string()),
         None => (target.clone(), String::new()),
     };
-    let path = url_decode_teks(&raw_path).ok_or(SALAH)?;
+    // Di jalur `+` adalah `+` (RFC 3986 §3.3); cuma query yang membacanya sebagai spasi (AGI-20261201-07).
+    let path = url_decode_teks(&raw_path.replace('+', "%2B")).ok_or(SALAH)?;
     if !jalur_satu_ejaan(&raw_path, &path) { return Err(SALAH); }
+    // `/admin/` dan `/admin` satu jalur bagi router, jadi middleware juga harus melihat satu ejaan (AGI-20261119-19).
+    let path = if path.len() > 1 && path.ends_with('/') { path[..path.len() - 1].to_string() } else { path };
     let query = parse_query(&query_string).ok_or(SALAH)?;
 
     let besar: Tolak = (431, "Request Header Fields Too Large");
@@ -800,8 +774,20 @@ fn write_response(stream: &mut TcpStream, status: i128, content_type: &str, body
     write_response_bytes(stream, status, content_type, body.as_bytes(), extra_headers)
 }
 
+thread_local! {
+    /// Permintaan yang sedang dijawab utas koneksi ini ber-metode `HEAD` (dipasang sesudah permintaan terbaca).
+    static HEAD_KINI: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Jawaban tanpa badan (RFC 9110 §9.3.2, RFC 9112 §6.3): `HEAD`, `1xx`, `204`, `304` — dulu badannya tetap dikirim,
+/// dan di balik proxy keep-alive itu menggeser jawaban berikutnya (AGI-20261201-07).
+fn tanpa_badan(status: i128) -> bool { HEAD_KINI.with(|h| h.get()) || (100..200).contains(&status) || status == 204 || status == 304 }
+
 fn write_response_bytes(stream: &mut TcpStream, status: i128, content_type: &str, body: &[u8], extra_headers: &[(String, String)]) {
+    let body: &[u8] = if tanpa_badan(status) && !HEAD_KINI.with(|h| h.get()) { &[] } else { body };
     let kepala = kepala_jawaban(status, content_type, body.len(), extra_headers);
+    // `HEAD`: kepalanya sama dengan `GET` (termasuk `Content-Length`), badannya tidak dikirim.
+    let body: &[u8] = if tanpa_badan(status) { &[] } else { body };
     let akhir = std::time::Duration::from_secs(30) + std::time::Duration::from_secs((body.len() / 16384) as u64);
     let mulai = std::time::Instant::now();
     if !tulis_bertenggat(stream, kepala.as_bytes(), akhir, std::time::Duration::ZERO) { return; }
@@ -810,10 +796,13 @@ fn write_response_bytes(stream: &mut TcpStream, status: i128, content_type: &str
 }
 
 fn kepala_jawaban(status: i128, content_type: &str, n: usize, extra_headers: &[(String, String)]) -> String {
-    let mut out = format!(
-        "HTTP/1.1 {} {}\r\nContent-Type: {}\r\nContent-Length: {}\r\nConnection: close\r\n",
-        status, status_reason(status), content_type, n
-    );
+    // `1xx`/`204` tidak boleh membawa `Content-Length` (RFC 9110 §8.6).
+    let mut out = if (100..200).contains(&status) || status == 204 {
+        format!("HTTP/1.1 {} {}\r\nConnection: close\r\n", status, status_reason(status))
+    } else {
+        format!("HTTP/1.1 {} {}\r\nContent-Type: {}\r\nContent-Length: {}\r\nConnection: close\r\n",
+            status, status_reason(status), content_type, n)
+    };
     for (k, v) in extra_headers { out.push_str(&format!("{}: {}\r\n", k, v)); }
     // Peramban tidak menebak jenis isi: unggahan `.txt`/tanpa ekstensi berisi HTML tidak jadi halaman (stored XSS),
     // bawaan Django dan helmet. Aplikasi yang memasang kepalanya sendiri tidak ditimpa.
@@ -915,6 +904,7 @@ fn kirim_berkas(stream: &mut TcpStream, mut f: std::fs::File, ctype: &str, n: u6
         !sisa.is_zero() && stream.set_write_timeout(Some(sisa)).is_ok() && stream.write_all(b).is_ok()
     };
     if !tulis(stream, kepala_jawaban(200, ctype, n as usize, &[]).as_bytes()) { return; }
+    if HEAD_KINI.with(|h| h.get()) { let _ = stream.flush(); return; }
     let mut buf = vec![0u8; 16384];
     let mut sisa = n;
     while sisa > 0 {
@@ -1024,10 +1014,12 @@ fn handle_connection(panggil: &mut PemanggilHandler, router_id: u64, mut stream:
     let mut reader = BufReader::new(Tenggat::baru(salinan, TUNGGU_PERMINTAAN));
 
     // Klien yang diam atau menetes tidak boleh menahan thread; batasnya dilepas sesudah permintaan terbaca.
+    HEAD_KINI.with(|h| h.set(false));
     let pr = match parse_request(&mut reader) {
         Ok(p) => p,
         Err((kode, teks)) => { write_response(&mut stream, kode, "text/plain", teks, &[]); return; }
     };
+    HEAD_KINI.with(|h| h.set(pr.method == "HEAD"));
     stream.set_read_timeout(None).ok();
 
     let router = { routers().lock().unwrap_or_else(|p| p.into_inner()).get(&router_id).cloned() };
@@ -1040,6 +1032,7 @@ fn handle_connection(panggil: &mut PemanggilHandler, router_id: u64, mut stream:
     // sebuah middleware otentikasi benar-benar menutupi semuanya.
     let mut pr = pr;
     let badan = std::mem::take(&mut pr.body);
+    let tanpa_badan = badan.is_empty();
     let mut req_val = build_request_value(&pr, badan, Vec::new(), &remote_addr);
     let mut hasil_awal: Option<Value> = None;
     for mw in &router.sebelum {
@@ -1057,7 +1050,8 @@ fn handle_connection(panggil: &mut PemanggilHandler, router_id: u64, mut stream:
     }
 
     // ── Upgrade ke WebSocket ─────────────────────────────────────────
-    if hasil_awal.is_none() && !router.ws.is_empty() {
+    // RFC 6455 §4.1: cuma `GET` tanpa badan; badan yang terlanjur dipesan tidak ikut hidup selama koneksi WS.
+    if hasil_awal.is_none() && !router.ws.is_empty() && pr.method == "GET" && tanpa_badan {
         if let Some(kunci) = super::ws::minta_upgrade(&pr.headers) {
             let jalur = ambil_str(&req_val, "path").unwrap_or_else(|| pr.path.clone());
             let cocok = router.ws.iter()
@@ -1093,7 +1087,9 @@ fn handle_connection(panggil: &mut PemanggilHandler, router_id: u64, mut stream:
     let mut _jaga_berkas: Option<Pesanan> = None;
     let (status, ctype, body, extra_headers) = if let Some(v) = hasil_awal {
         value_to_response(v)
-    } else if let Some(st) = try_serve_static(&router.static_mounts, &path_kini) {
+    } else if let Some(st) = matches!(method_kini.as_str(), "GET" | "HEAD")
+        .then(|| try_serve_static(&router.static_mounts, &path_kini)).flatten() {
+        // Berkas statis cuma untuk GET/HEAD: `POST` ke URL yang kebetulan berkas harus sampai ke route-nya.
         // 2) File statis, supaya route dinamis tidak perlu tahu-menahu soal itu. Tanpa middleware `sesudah` ia
         //    dialirkan dari disk; dengan itu badannya dimuat, di bawah anggaran bersama.
         match st {
@@ -1136,8 +1132,10 @@ fn handle_connection(panggil: &mut PemanggilHandler, router_id: u64, mut stream:
                         // Awalan milik interpreter dibuang: badan 500 sama di dua mesin.
                         let e = e.to_string();
                         let e = e.strip_prefix("runtime error: ").unwrap_or(&e);
-                        crate::host::galat_baris(&format!(
-                            "dok::serve: {} {} gagal di handler: {}", method_kini, path_kini, e));
+                        // Dalam bahasa pesan, seperti galat lain; di LLVM isinya sudah diterjemahkan biner (idempoten).
+                        let e = &crate::terjemah::t(e);
+                        crate::host::galat_baris(&crate::terjemah::t(&format!(
+                            "dok::serve: {} {} gagal di handler: {}", method_kini, path_kini, e)));
                         (500, "text/plain; charset=utf-8".to_string(), format!("handler error: {}", e).into_bytes(), Vec::new())
                     }
                 }
@@ -1357,6 +1355,16 @@ mod tes_permintaan {
     }
 
     fn urai(b: &[u8]) -> Result<ParsedRequest, Tolak> { parse_request(&mut std::io::Cursor::new(b)) }
+
+    /// AGI-20261119-19: `/admin/` sampai ke middleware sebagai `/admin`, ejaan yang sama dengan router.
+    #[test]
+    fn garis_miring_ekor_satu_ejaan() {
+        let jalur = |t: &str| urai(format!("GET {} HTTP/1.1\r\nHost: x\r\n\r\n", t).as_bytes()).ok().map(|p| p.path);
+        assert_eq!(jalur("/admin/").as_deref(), Some("/admin"));
+        assert_eq!(jalur("/a/b/?q=1").as_deref(), Some("/a/b"));
+        assert_eq!(jalur("/").as_deref(), Some("/"));
+        assert_eq!(jalur("/admin//"), None);
+    }
     fn kode(b: &[u8]) -> i128 { urai(b).err().map_or(200, |t| t.0) }
 
     #[test]
@@ -1425,6 +1433,16 @@ mod tes_permintaan {
         let banyak = |n: usize| format!("GET / HTTP/1.0\r\n{}\r\n", "X: 1\r\n".repeat(n));
         assert_eq!(urai(banyak(MAKS_HEADER).as_bytes()).unwrap().headers.len(), MAKS_HEADER);
         assert_eq!(kode(banyak(MAKS_HEADER + 1).as_bytes()), 431);
+    }
+
+    /// AGI-20261201-07: `+` di jalur tetap `+` (cuma query yang membacanya sebagai spasi).
+    #[test]
+    fn plus_di_jalur_bukan_spasi() {
+        static NOL: AtomicUsize = AtomicUsize::new(0);
+        let p = parse_request_dgn(&mut std::io::Cursor::new(b"GET /a+b%20c?q=x+y HTTP/1.1\r\nHost: a\r\n\r\n".to_vec()), &NOL, 10)
+            .unwrap();
+        assert_eq!(p.path, "/a+b c");
+        assert_eq!(p.query_string, "q=x+y");
     }
 
     #[test]

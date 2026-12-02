@@ -209,7 +209,7 @@ impl Codegen {
 
     /// `coerce` yang tidak melapor: pasangan tipe yang mustahil dijawab `None` (galatnya dibuang), karena situs dinamis
     /// mencoba tiap argumen ke tiap parameter dan cuma satu kombinasi yang terpakai saat jalan.
-    fn coerce_diam(&mut self, v: &Val, ke: &JrgType) -> Option<Val> {
+    pub(crate) fn coerce_diam(&mut self, v: &Val, ke: &JrgType) -> Option<Val> {
         let n = self.errors.len();
         let r = self.coerce(v, ke);
         if self.errors.len() > n { self.errors.truncate(n); return None; }
@@ -296,7 +296,8 @@ impl Codegen {
         if d.params.len() != k || d.params.iter().any(|p| p.is_variadic) {
             let celah = "spread ke fungsi berparameter pengumpul (`sisa...`) lewat nilai fungsi belum didukung backend \
                          LLVM; interpreter dan `--vm` mendukungnya".to_string();
-            return (vec![celah.clone(); k], celah, String::new());
+            // Jalur "kebanyakan" menyisipkan jumlahnya saat jalan: diberi tempat, bukan menempel di akhir kalimat.
+            return (vec![celah.clone(); k], format!("{} (diberi ", celah), " argumen)".to_string());
         }
         let wajib = d.params.iter().take_while(|p| p.default.is_none()).count();
         let kurang = (0..k).map(|n| if n < wajib {

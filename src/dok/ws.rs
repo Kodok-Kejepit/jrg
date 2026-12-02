@@ -296,6 +296,10 @@ fn terima_pesan(k: &Koneksi, aliran: &mut TcpStream, sisa: &mut Vec<u8>, pesanan
                 match f.jenis {
                     Jenis::Ping | Jenis::Pong => {
                         if f.jenis == Jenis::Ping { let _ = k.kirim(&tulis_frame(Jenis::Pong, &f.muatan)); }
+                        // Frame kendali tidak dipegang: anggaran bersama dikembalikan dan tenggat pesan tidak
+                        // ikut diperpanjang olehnya (AGI-20261119-16).
+                        pesanan.sisakan(sisa.len() + gabung.len());
+                        diterima = diterima.saturating_sub(n);
                         if sisa.is_empty() && gabung.is_empty() { mulai = None; diterima = 0; }
                         continue;
                     }
@@ -307,7 +311,13 @@ fn terima_pesan(k: &Koneksi, aliran: &mut TcpStream, sisa: &mut Vec<u8>, pesanan
                     _ => {
                         match gabung_fragmen(&mut jenis_awal, &mut gabung, f) {
                             Err((kode, pesan)) => { tutup_dengan(k, kode); return Err(pesan); }
-                            Ok(None) => continue,
+                            // Kepala frame tidak dipegang: pesanan dan tenggat cuma sebesar isi yang ditahan — dulu
+                            // fragmen 0 byte memesan seluruh anggaran bersama dan tenggatnya berjam-jam (AGI-20261201-19).
+                            Ok(None) => {
+                                pesanan.sisakan(sisa.len() + gabung.len());
+                                diterima = diterima.min(sisa.len() + gabung.len());
+                                continue;
+                            }
                             Ok(Some((Jenis::Biner, isi))) => {
                                 return Ok(some(super::crypto::byte_ke_array(isi)));
                             }
@@ -486,6 +496,30 @@ mod tes {
         assert!(gabung_fragmen(&mut awal, &mut gabung, buka).unwrap().is_none());
         let tabrak = Frame { fin: true, jenis: Jenis::Biner, muatan: b"lo".to_vec() };
         assert_eq!(gabung_fragmen(&mut awal, &mut gabung, tabrak).unwrap_err().0, 1002);
+    }
+
+    /// AGI-20261201-19: kepala frame lanjutan kosong tidak ikut dipesan dari anggaran badan bersama.
+    #[test]
+    fn fragmen_kosong_tidak_memesan_anggaran() {
+        use std::io::Read;
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut klien = TcpStream::connect(l.local_addr().unwrap()).unwrap();
+        let id = terima(l.accept().unwrap().0, "dGhlIHNhbXBsZSBub25jZQ==").unwrap();
+        let mut kepala = Vec::new();
+        let mut satu = [0u8; 1];
+        while !kepala.ends_with(b"\r\n\r\n") { klien.read_exact(&mut satu).unwrap(); kepala.push(satu[0]); }
+        let penerima = std::thread::spawn(move || ws_recv(&[nilai_handle(id)]));
+        let mut f = vec![0x01, 0x81, 0, 0, 0, 0, b'a'];
+        for _ in 0..2_000_000 { f.extend_from_slice(&[0x00, 0x80, 0, 0, 0, 0]); }
+        let awal = super::super::http::BADAN_TERPAKAI.load(std::sync::atomic::Ordering::Acquire);
+        klien.write_all(&f).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        let kini = super::super::http::BADAN_TERPAKAI.load(std::sync::atomic::Ordering::Acquire);
+        klien.write_all(&[0x80, 0x81, 0, 0, 0, 0, b'b']).unwrap();
+        let hasil = penerima.join().unwrap().unwrap();
+        lepas(id);
+        assert!(kini.saturating_sub(awal) < 4 << 20, "{} byte dipesan untuk 12 MB kepala kosong", kini.saturating_sub(awal));
+        assert!(format!("{:?}", hasil).contains("ab"), "{:?}", hasil);
     }
 }
 

@@ -4,7 +4,7 @@
 
 use std::sync::{Arc, Mutex, OnceLock};
 
-use crate::vm::value::VmValue;
+use crate::vm::value::{Larik, VmValue};
 
 /// Posisi dalam byte. Tag dibaca selebar satu byte di `tag`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -24,10 +24,13 @@ pub struct TataLetak {
     pub arc_kuat: usize,
     pub arc_lemah: usize,
     pub arc_isi: usize,
-    /// `Vec` di dalam `Mutex<Vec<VmValue>>`.
+    /// `Larik` (yang diawali `Vec`-nya) di dalam `Mutex<Larik>`.
     pub mutex_isi: usize,
     pub vec_ptr: usize,
     pub vec_len: usize,
+    /// Penanda jenis isi dan hitungan pindaian, dari awal `Larik` (`repr(C)`).
+    pub larik_jenis: usize,
+    pub larik_pindai: usize,
     pub vm_stack: usize,
 }
 
@@ -115,7 +118,7 @@ fn temukan() -> Option<TataLetak> {
     if [isi_int..isi_int + 16, isi_float..isi_float + 8, isi_bool..isi_bool + 1].iter().any(|r| r.contains(&tag)) { return None; }
 
     // `Arc`: kata di isi `Array` yang menunjuk awal `ArcInner`; hitungan dan isinya dari `Arc::as_ptr`.
-    let arc_contoh: Vec<Arc<Mutex<Vec<VmValue>>>> = larik_nilai.iter().map(|v| match v {
+    let arc_contoh: Vec<Arc<Mutex<Larik>>> = larik_nilai.iter().map(|v| match v {
         VmValue::Array(a) => Arc::clone(a),
         _ => unreachable!("dibangun sebagai larik"),
     }).collect();
@@ -145,10 +148,12 @@ fn temukan() -> Option<TataLetak> {
     if arc_kuat == arc_lemah || baca(arc_kuat) != kuat0 || baca(arc_lemah) != lemah0 + 1 { return None; }
 
     // `Vec` di dalam `Mutex`: alamat isi dari pinjamannya; penunjuk dan panjang dari `Vec` yang dikenal.
-    let m: &Mutex<Vec<VmValue>> = &arc_contoh[3];
+    let m: &Mutex<Larik> = &arc_contoh[3];
     let mutex_isi = {
         let g = m.lock().ok()?;
-        &*g as *const Vec<VmValue> as usize - m as *const _ as usize
+        let (larik, vec) = (&*g as *const Larik as usize, &**g as *const Vec<VmValue> as usize);
+        if larik != vec { return None; }
+        larik - m as *const _ as usize
     };
     let mut v: Vec<VmValue> = Vec::with_capacity(7);
     v.extend((0..3).map(VmValue::Int));
@@ -161,6 +166,7 @@ fn temukan() -> Option<TataLetak> {
     let t = TataLetak {
         ukuran, tag, tag_nil, tag_bool, tag_int, tag_float, tag_array, isi_bool, isi_int, isi_float, isi_array,
         arc_kuat, arc_lemah, arc_isi, mutex_isi, vec_ptr, vec_len,
+        larik_jenis: std::mem::offset_of!(Larik, jenis), larik_pindai: std::mem::offset_of!(Larik, pindai),
         vm_stack: std::mem::offset_of!(crate::vm::Vm, stack),
     };
     periksa(&t).then_some(t)
@@ -210,7 +216,19 @@ fn periksa(t: &TataLetak) -> bool {
     let skalar = byte(VmValue::Float(-1.25)).get(t.isi_float..t.isi_float + 8) == Some(&(-1.25f64).to_bits().to_le_bytes()[..])
         && byte(VmValue::Bool(true))[t.isi_bool] == 1
         && byte(VmValue::Nil)[t.tag] == t.tag_nil;
-    ok && skalar
+    // Penanda jenis isi `Larik`, dibaca seperti kode JIT membacanya.
+    let penanda = |v: &VmValue| -> Option<u8> {
+        let VmValue::Array(a) = v else { return None };
+        let p = Arc::as_ptr(a) as usize + t.mutex_isi + t.larik_jenis;
+        Some(unsafe { std::ptr::read_volatile(p as *const u8) })
+    };
+    let bulat = VmValue::array(vec![VmValue::Int(3), VmValue::Int(-4)]);
+    let pecahan = VmValue::array(vec![VmValue::Float(0.5)]);
+    let jenis = |v: &VmValue| if let VmValue::Array(a) = v { a.lock().map(|mut g| g.tandai_jenis()).unwrap_or(9) } else { 9 };
+    let tanda = jenis(&bulat) == crate::vm::value::JENIS_BULAT && penanda(&bulat) == Some(crate::vm::value::JENIS_BULAT)
+        && jenis(&pecahan) == crate::vm::value::JENIS_PECAHAN && penanda(&pecahan) == Some(crate::vm::value::JENIS_PECAHAN)
+        && jenis(&campur) == crate::vm::value::JENIS_TAK_TAHU && penanda(&campur) == Some(crate::vm::value::JENIS_TAK_TAHU);
+    ok && skalar && tanda
 }
 
 #[cfg(test)]

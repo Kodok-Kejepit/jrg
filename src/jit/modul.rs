@@ -71,7 +71,8 @@ fn modul() -> &'static Mutex<Option<ModulJit>> {
     static M: OnceLock<Mutex<Option<ModulJit>>> = OnceLock::new();
     M.get_or_init(|| {
         let mut fb = settings::builder();
-        let _ = fb.set("opt_level", "speed");
+        // `JRG_JIT_OPT`: tingkat optimasi Cranelift lain (`none`, `speed_and_size`) untuk ukuran A/B.
+        let _ = fb.set("opt_level", std::env::var("JRG_JIT_OPT").as_deref().unwrap_or("speed"));
         let _ = fb.set("is_pic", "false");
         let _ = fb.set("use_colocated_libcalls", "false");
         // Verifier IR memeriksa `turun.rs` di build debug dan mode stres; di jalan biasa cuma biaya kompilasi.
@@ -105,7 +106,10 @@ fn modul() -> &'static Mutex<Option<ModulJit>> {
             jb.symbol("jrg_jit_metode_tukar", lambat::metode_tukar as *const u8);
             jb.symbol("jrg_jit_metode_lokal", lambat::metode_lokal as *const u8);
             jb.symbol("jrg_jit_karakter_lokal", lambat::karakter_lokal as *const u8);
+            jb.symbol("jrg_jit_karakter_memo", lambat::karakter_memo as *const u8);
+            jb.symbol("jrg_jit_panjang_memo", lambat::panjang_memo as *const u8);
             jb.symbol("jrg_jit_konteks_mentah", lambat::konteks_mentah as *const u8);
+            jb.symbol("jrg_jit_tandai_larik", lambat::tandai_larik as *const u8);
             jb.symbol("jrg_jit_masuk_ringan", lambat::masuk_ringan as *const u8);
             jb.symbol("jrg_jit_keluar_ringan", lambat::keluar_ringan as *const u8);
             jb.symbol("jrg_jit_karakter", lambat::karakter as *const u8);
@@ -119,11 +123,15 @@ fn modul() -> &'static Mutex<Option<ModulJit>> {
             jb.symbol("jrg_jit_keluar_ringan_angka", lambat::keluar_ringan_angka as *const u8);
             jb.symbol("jrg_jit_teks_bulat", lambat::teks_bulat as *const u8);
             jb.symbol("jrg_jit_tambah_nilai", lambat::tambah_nilai as *const u8);
+            jb.symbol("jrg_jit_tambah_kanan", lambat::tambah_kanan as *const u8);
+            jb.symbol("jrg_jit_bawaan_sumber", lambat::bawaan_sumber as *const u8);
+            jb.symbol("jrg_jit_teks_ubah", lambat::teks_ubah as *const u8);
             jb.symbol("jrg_jit_keluar_ringan_nilai", lambat::keluar_ringan_nilai as *const u8);
             jb.symbol("jrg_jit_ubah_baca", lambat::ubah_baca as *const u8);
             jb.symbol("jrg_jit_ubah_tulis", lambat::ubah_tulis as *const u8);
             jb.symbol("jrg_jit_ubah_tulis_lokal", lambat::ubah_tulis_lokal as *const u8);
             jb.symbol("jrg_jit_ubah_siap", lambat::ubah_siap as *const u8);
+            jb.symbol("jrg_jit_buka_struktur", lambat::buka_struktur as *const u8);
             jb.symbol("jrg_jit_buka_lokal", lambat::buka_lokal as *const u8);
             jb.symbol("jrg_jit_iter_ada", lambat::iter_ada as *const u8);
             jb.symbol("jrg_jit_maju", lambat::maju as *const u8);
@@ -177,7 +185,10 @@ fn modul() -> &'static Mutex<Option<ModulJit>> {
                 metode_tukar: impor("jrg_jit_metode_tukar", &[I64, I64], Some(I32))?,
                 metode_lokal: impor("jrg_jit_metode_lokal", &[I64, I64, I64, I32], Some(I32))?,
                 karakter_lokal: impor("jrg_jit_karakter_lokal", &[I64, I64], Some(I64))?,
+                karakter_memo: impor("jrg_jit_karakter_memo", &[I64, I64, p], Some(I64))?,
+                panjang_memo: impor("jrg_jit_panjang_memo", &[I64, p, p], Some(I32))?,
                 konteks_mentah: impor("jrg_jit_konteks_mentah", &[p], None)?,
+                tandai_larik: impor("jrg_jit_tandai_larik", &[p], Some(I64))?,
                 masuk_ringan: impor("jrg_jit_masuk_ringan", &[I64, p, I64, I64, p, p, p], Some(I32))?,
                 keluar_ringan: impor("jrg_jit_keluar_ringan", &[I64, I64, p], Some(I32))?,
                 karakter: impor("jrg_jit_karakter", &[I64, I64], Some(I64))?,
@@ -191,11 +202,15 @@ fn modul() -> &'static Mutex<Option<ModulJit>> {
                 keluar_ringan_angka: impor("jrg_jit_keluar_ringan_angka", &[I64, I64, p, I64], Some(I32))?,
                 teks_bulat: impor("jrg_jit_teks_bulat", &[I64, I64], None)?,
                 tambah_nilai: impor("jrg_jit_tambah_nilai", &[I64, p, I64, p], Some(I32))?,
+                tambah_kanan: impor("jrg_jit_tambah_kanan", &[I64, p, I64, p, I64, I64, I64], Some(I32))?,
+                bawaan_sumber: impor("jrg_jit_bawaan_sumber", &[I64, I64, I64, I64, p], Some(I32))?,
+                teks_ubah: impor("jrg_jit_teks_ubah", &[I64, I64, I64, I64, p, I64], Some(I32))?,
                 keluar_ringan_nilai: impor("jrg_jit_keluar_ringan_nilai", &[I64, I64, p], Some(I32))?,
                 ubah_baca: impor("jrg_jit_ubah_baca", &[I64, I64, p], Some(I32))?,
                 ubah_tulis: impor("jrg_jit_ubah_tulis", &[I64, I64, p], None)?,
                 ubah_tulis_lokal: impor("jrg_jit_ubah_tulis_lokal", &[I64, I64, p], None)?,
                 ubah_siap: impor("jrg_jit_ubah_siap", &[I64, I64, p], Some(p))?,
+                buka_struktur: impor("jrg_jit_buka_struktur", &[I64, p, I64, I64, p], Some(I32))?,
                 buka_lokal: impor("jrg_jit_buka_lokal", &[I64, I32, p], Some(I32))?,
                 iter_ada: impor("jrg_jit_iter_ada", &[I64], Some(I32))?,
                 maju: impor("jrg_jit_maju", &[I64], Some(I32))?,
@@ -243,11 +258,12 @@ pub fn ditolak() -> Vec<(String, String)> {
 }
 
 /// Fungsi, instruksi masuk, boleh `Return` native, jenis stack di titik masuk, versi kode chunk-nya.
-type Kunci = (usize, usize, u8, Vec<Jenis>, u32);
+/// Fungsi, titik masuk, konvensi kembali, jenis masuk, versi, dan posisi masuk `Lebar` yang pasti 0..2^64 (`sempit`).
+type Kunci = (usize, usize, u8, Vec<Jenis>, u32, u64);
 
 fn kunci(f: &Arc<VmFunction>, masuk: usize, kembali: u8, jenis: &[Jenis]) -> Kunci {
     let versi = f.chunk.kode_jit.versi.load(std::sync::atomic::Ordering::Relaxed);
-    (Arc::as_ptr(f) as usize, masuk, kembali, jenis.to_vec(), versi)
+    (Arc::as_ptr(f) as usize, masuk, kembali, jenis.to_vec(), versi, 0)
 }
 
 /// Unit ke-`i` callee bulat (berkonvensi `turun::tanda_tangan_bulat`).
@@ -267,12 +283,13 @@ pub fn info(fid: u32) -> (Arc<VmFunction>, Arc<layak::Rencana>) {
 
 /// Kompilasi titik masuk `masuk` fungsi `f` (stack bingkai berjenis `jenis`) beserta callee-nya.
 pub fn kompilasi(
-    f: &Arc<VmFunction>, masuk: usize, jenis: &[Jenis], kembali: u8,
+    f: &Arc<VmFunction>, masuk: usize, jenis: &[Jenis], kembali: u8, sempit: u64,
     cari: &dyn Fn(&str) -> Option<Arc<VmFunction>>,
 ) -> Option<KodeJit> {
     let mut g = modul().lock().unwrap_or_else(|p| p.into_inner());
     let mj = g.as_mut()?;
-    let k0 = kunci(f, masuk, kembali, jenis);
+    let mut k0 = kunci(f, masuk, kembali, jenis);
+    k0.5 = sempit;
     if let Some((id, _, langsung)) = mj.jadi.get(&k0) {
         return Some(KodeJit { masuk: unsafe { std::mem::transmute(mj.m.get_finalized_function(*id)) }, langsung: *langsung });
     }
@@ -334,6 +351,7 @@ pub fn kompilasi(
     };
     let mut ctx = mj.m.make_context();
     let mut utuh = true;
+    let mut ukuran = vec![0usize; baru.len()];
     let fid0 = mj.info.len() as u32;
     // Callee lebih dulu (ditemukan sesudah pemanggilnya), supaya badannya sudah ada saat pemanggilnya disisipi.
     for (i, (k, h, r)) in baru.iter().enumerate().rev() {
@@ -349,12 +367,19 @@ pub fn kompilasi(
         ctx.func.signature = if k.2 == layak::KEMBALI_BULAT { turun::tanda_tangan_bulat(cc, h.arity as usize) } else { sig.clone() };
         let impor = turun::Impor {
             catat: mj.catat, undi: mj.undi, baca: mj.baca, tulis: mj.tulis, fid: fid0 + i as u32, lambat: &mj.lambat, ringan: &ringan,
+            sempit: k.5,
         };
         // JIR (bawaan; `JRG_JIT_JIR=mati` mematikannya) untuk unit di cakupannya, selain itu penurun langsung.
         // Callee panggilan langsung yang JIR-nya sudah ada boleh disisipkan pembangun (`jir::bangun`, JIR-3).
         let sisip: Vec<Option<(std::sync::Arc<super::jir::Fungsi>, u32)>> = r.langsung.iter()
             .map(|(i, jenis)| mj.jir_jadi.get(&kunci(&r.callee[*i], 0, layak::KEMBALI_SKALAR, jenis)).cloned()).collect();
-        let jir = super::jir::aktif().then(|| super::jir::bangun::bangun(h, r, impor.undi.is_some(), &sisip));
+        // Callee bulat disisipkan cuma di unit yang dimasuki dari VM: rekaman `SISIP` milik unit berkonvensi bulat
+        // (dipanggil kode native) akan berada di bawah bingkai barunya, dan `deopt::pulihkan` cuma menerimanya di
+        // bingkai terluar.
+        let sisip_bulat: Vec<Option<(std::sync::Arc<super::jir::Fungsi>, u32)>> = (0..r.callee.len())
+            .map(|i| (k.2 != layak::KEMBALI_BULAT && asli.contains(&i))
+                .then(|| mj.jir_jadi.get(&kunci_callee(&r.callee[i])).cloned()).flatten()).collect();
+        let jir = super::jir::aktif().then(|| super::jir::bangun::bangun(h, r, impor.undi.is_some(), &sisip, &sisip_bulat));
         if std::env::var("JRG_JIT_LOG").is_ok_and(|v| v == "jir") {
             match &jir { Some(Ok(fj)) => eprintln!("[jit] jir {}:\n{fj}", h.name), Some(Err(e)) => eprintln!("[jit] jir {}: {e}", h.name), None => {} }
         }
@@ -362,7 +387,9 @@ pub fn kompilasi(
             Some(Ok(fj)) => {
                 super::jir::turun::turunkan(&mut mj.m, &mut ctx.func, &mut mj.fctx, &fj, &impor, &callee, &langsung);
                 super::jir::UNIT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                if k.2 == layak::KEMBALI_SKALAR { mj.jir_jadi.insert(k.clone(), (std::sync::Arc::new(fj), fid0 + i as u32)); }
+                if k.2 == layak::KEMBALI_SKALAR || k.2 == layak::KEMBALI_BULAT {
+                    mj.jir_jadi.insert(k.clone(), (std::sync::Arc::new(fj), fid0 + i as u32));
+                }
             }
             _ => turun::turunkan(&mut mj.m, &mut ctx.func, &mut mj.fctx, h, r, &callee, &langsung, &impor),
         }
@@ -375,7 +402,10 @@ pub fn kompilasi(
         let clif = std::env::var("JRG_JIT_LOG").is_ok_and(|v| v == "clif");
         if clif { eprintln!("[jit] clif {}:\n{}", h.name, ctx.func.display()); ctx.set_disasm(true); }
         utuh = mj.m.define_function(id_baru[i], &mut ctx).is_ok();
+        if utuh { if let Some(c) = ctx.compiled_code() { ukuran[i] = c.code_info().total_size as usize; } }
         if clif { if let Some(v) = ctx.compiled_code().and_then(|c| c.vcode.as_ref()) { eprintln!("[jit] mesin {}:\n{}", h.name, v); } }
+        // `JRG_JIT_LOG=clif-opt`: IR sesudah optimasi Cranelift (e-graph, elaborasi), sebelum alokasi register.
+        if std::env::var("JRG_JIT_LOG").is_ok_and(|v| v == "clif-opt") { eprintln!("[jit] clif-opt {}:\n{}", h.name, ctx.func.display()); }
         mj.m.clear_context(&mut ctx);
         if !utuh { break; }
     }
@@ -384,6 +414,17 @@ pub fn kompilasi(
         // Deklarasi yang tak terdefinisi menggagalkan finalisasi berikutnya; proses ini berhenti memakai JIT.
         *g = None;
         return None;
+    }
+    // `JRG_JIT_LOG=kode`: alamat dan ukuran tiap fungsi, byte-nya ke `$TMPDIR/jrg-jit-<alamat>.bin` (untuk `objdump -b
+    // binary --adjust-vma` dan biaya per alamat dari callgrind).
+    if std::env::var("JRG_JIT_LOG").is_ok_and(|v| v == "kode") {
+        for (i, (_, h, _)) in baru.iter().enumerate() {
+            let p = mj.m.get_finalized_function(id_baru[i]);
+            let byte = unsafe { std::slice::from_raw_parts(p, ukuran[i]) };
+            let berkas = std::env::temp_dir().join(format!("jrg-jit-{:x}.bin", p as usize));
+            let _ = std::fs::write(&berkas, byte);
+            eprintln!("[jit] kode {} {:#x} {} {}", h.name, p as usize, ukuran[i], berkas.display());
+        }
     }
     for (i, (k, h, r)) in baru.into_iter().enumerate() {
         let langsung = !r.langsung.is_empty();

@@ -27,7 +27,7 @@ impl Vm {
                  argumennya: `terap(f, [1, 2])`".to_string())),
         };
         let daftar = match args.get(1) {
-            Some(VmValue::Array(a)) => a.lock().unwrap().clone(),
+            Some(VmValue::Array(a)) => a.lock().unwrap().to_vec(),
             Some(lain) => return Err(VmError::new(format!(
                 "terap: argumen 2 harus array, dapat `{}`", lain.type_name_penuh()))),
             None => Vec::new(),
@@ -80,7 +80,7 @@ impl Vm {
         let galat = |m: String| VmError::new(crate::interpreter::pesan_terap_bernama(&m));
         let ambil = |i: usize| -> VmResult<Vec<VmValue>> {
             match args.get(i) {
-                Some(VmValue::Array(a)) => Ok(a.lock().unwrap_or_else(|p| p.into_inner()).clone()),
+                Some(VmValue::Array(a)) => Ok(a.lock().unwrap_or_else(|p| p.into_inner()).to_vec()),
                 None => Ok(Vec::new()),
                 Some(lain) => Err(galat(format!("argumen ke-{} harus array, dapat `{}`",
                                                 i + 1, lain.type_name_penuh()))),
@@ -219,7 +219,7 @@ impl Vm {
                 Ok(format!("{} {{{}}}", crate::ruang_tipe::bersih(&awalan), bagian.join(", ")))
             }
             VmValue::Array(a) => {
-                let isi: Vec<VmValue> = a.lock().unwrap().clone();
+                let isi: Vec<VmValue> = a.lock().unwrap().to_vec();
                 let mut bagian = Vec::with_capacity(isi.len());
                 for x in &isi {
                     bagian.push(self.tampil(x)?);
@@ -238,7 +238,7 @@ impl Vm {
         }
     }
 
-    fn mungkin_punya_hook(v: &VmValue) -> bool {
+    pub(crate) fn mungkin_punya_hook(v: &VmValue) -> bool {
         matches!(v, VmValue::Map(_) | VmValue::Array(_) | VmValue::Tuple(_))
     }
 
@@ -531,7 +531,9 @@ impl Vm {
             });
 
         if let Err(e) = hasil {
-            return Err(super::vm::VmError::new(format!("{}: tidak bisa membuat thread: {}", nama, e)));
+            // Kalimat yang sama dengan interpreter (`tugas.rs`): di peramban tidak ada thread sama sekali.
+            return Err(super::vm::VmError::new(crate::host::tanpa_thread(&format!("`{}::new`", tipe), &e)
+                .unwrap_or_else(|| format!("{}: tidak bisa membuat thread: {}", nama, e))));
         }
 
         let mut map = std::collections::HashMap::new();

@@ -85,7 +85,7 @@ pub fn spawn_goroutine(task: SpawnTask) -> Result<(), String> {
         }
         match vm.call_value_immediate(task.fn_val, task.args) {
             Ok(_)  => {}
-            Err(e) => crate::host::galat_baris(&format!("goroutine error: {}", e.msg)),
+            Err(e) => crate::host::galat_baris(&format!("goroutine error: {}", crate::terjemah::t(&e.msg))),
         }
         // Sama seperti goroutine interpreter: setor hasil profiler
         // thread ini sebelum ia selesai.

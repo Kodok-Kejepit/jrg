@@ -231,6 +231,11 @@ pub fn sebar_field_liar(sasaran: &str, field: &str) -> String {
              dimaksud satu per satu (`nama: sumber.nama`)", field, sasaran)
 }
 
+/// `dict { ...p }` atas pegangan pustaka (`Ptr`, `DokDb`, …): isinya id milik pustaka, bukan data (AGI-20261119-37).
+pub fn sebar_pegangan(tipe: &str) -> String {
+    format!("`dict {{ ...x }}`: `{}` adalah pegangan pustaka, bukan data — sebarkan datanya, bukan handle-nya", tipe)
+}
+
 /// Field pertama (urut abjad) milik basis sebar yang tidak ada di `boleh`.
 pub fn field_sebar_liar<'a>(ada: impl Iterator<Item = &'a String>, boleh: &[String]) -> Option<&'a String> {
     ada.filter(|k| !boleh.contains(k)).min()
@@ -346,6 +351,13 @@ pub fn field_fungsi_bukan_metode(tipe: &str, nama: &str) -> String {
          dulu field-nya: `(x.{n})(...)`\ncatatan: memanggilnya sebagai method akan \
          menyisipkan penerimanya sebagai argumen pertama, yang tidak pernah ditulis",
         n = nama, t = tipe)
+}
+
+/// `json::stringify`/`pretty`/`dok::json_encode` atas struct berfield privat (keputusan pemilik 2026-12-02).
+pub fn json_field_privat(tipe: &str, field: &str) -> String {
+    format!("field `{}` milik `{}` privat, jadi tidak ikut ditulis ke JSON — dan tidak dibuang diam-diam\n  \
+             bantuan: beri `pub` pada field itu kalau memang boleh keluar, atau susun dict berisi field yang boleh \
+             keluar (mis. lewat method `{}`)", field, tipe, tipe)
 }
 
 /// Nilai yang tidak punya padanan di JSON. Dulu `NaN`/`inf` ditulis apa
