@@ -193,7 +193,7 @@ impl Codegen {
         // ("string sebagai int"); sekarang tipe aslinya ditolak di situs pemakai seperti fungsi milik program.
         let hasil_tertulis = match &closure {
             Expr::Closure { ret: Some(TypeExpr::Named(nt)), .. } => match nt.name.as_str() {
-                "bool" => Some(JrgType::Bool), "int" => Some(JrgType::I64), "float" => Some(JrgType::F64),
+                "bool" => Some(JrgType::Bool), "int" => Some(JrgType::int_bawaan()), "float" => Some(JrgType::F64),
                 "string" => Some(JrgType::Str), _ => None,
             },
             _ => None,

@@ -356,7 +356,7 @@ impl Codegen {
         nama_diri: &str,
     ) -> Option<JrgType> {
         match e {
-            Expr::Literal(LitKind::Int(_), _) => Some(JrgType::I64),
+            Expr::Literal(LitKind::Int(_), _) => Some(JrgType::int_bawaan()),
             Expr::Literal(LitKind::Float(_), _) => Some(JrgType::F64),
             Expr::Literal(LitKind::Bool(_), _) => Some(JrgType::Bool),
             Expr::Literal(LitKind::Rune(_), _) => Some(JrgType::Rune),

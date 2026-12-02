@@ -54,6 +54,10 @@ pub enum JrgType {
 }
 
 impl JrgType {
+    /// `int` milik pemakai (anotasi `int`, literal bulat tanpa konteks): SATU sumber kebenaran.
+    /// Bukan lebar mesin — panjang, indeks dan ukuran tetap `i64` (`dokumentasi/src/llvm/rencana-int-bawaan.md`).
+    pub const fn int_bawaan() -> JrgType { JrgType::I64 }
+
     pub fn is_int(&self) -> bool {
         matches!(self, JrgType::I8 | JrgType::I16 | JrgType::I32 | JrgType::I64 | JrgType::I128
                      | JrgType::U8 | JrgType::U16 | JrgType::U32 | JrgType::U64 | JrgType::U128)

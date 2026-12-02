@@ -216,7 +216,7 @@ impl Codegen {
         let v = self.load_place(&keluar, &JrgType::Any);
         let tujuan = match bentuk.as_str() {
             "bool" => JrgType::Bool,
-            "int" => JrgType::I64,
+            "int" => JrgType::int_bawaan(),
             "float" => JrgType::F64,
             "string" => JrgType::Str,
             "array" => JrgType::Slice(Box::new(JrgType::Any)),

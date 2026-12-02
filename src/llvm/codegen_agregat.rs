@@ -209,7 +209,7 @@ impl Codegen {
         /// Tipe sebuah ekspresi yang seluruhnya literal; `None` begitu ada yang bukan literal.
         fn tipe_literal(e: &Expr) -> Option<JrgType> {
             Some(match e {
-                Expr::Literal(LitKind::Int(_), _) => JrgType::I64,
+                Expr::Literal(LitKind::Int(_), _) => JrgType::int_bawaan(),
                 Expr::Literal(LitKind::Float(_), _) => JrgType::F64,
                 Expr::Literal(LitKind::Bool(_), _) => JrgType::Bool,
                 Expr::Literal(LitKind::Str(_), _) | Expr::Literal(LitKind::RawStr(_), _) => JrgType::Str,

@@ -6,6 +6,24 @@ mungkin terjadi; semuanya dicatat di bagian **Memutus**.
 
 ## [Belum dirilis]
 
+## [0.6.5] — 2026-12-02
+
+Rilis perawatan. Perilaku program tidak berubah: IR LLVM yang dihasilkan untuk 667 program uji sama persis byte demi
+byte dengan 0.6.4.
+
+### Diubah
+
+- **Backend `--emit-llvm` menjadi mesin utama JRG.** Pengembangan berikutnya dipusatkan di sana; interpreter, VM, JIT
+  dan WebAssembly tetap didukung dan diuji, tapi untuk sementara tidak mendapat fitur baru.
+- **Langkah pertama menuju bilangan bulat berlebar pilihan di `--emit-llvm`.** Lebar `int` milik program (anotasi
+  `int` dan literal bulat) sekarang diputuskan di satu tempat di dalam kompilator. Ini persiapan untuk `i32` dan
+  `i128` di samping `int` 64 bit; untuk sekarang `int` tetap 64 bit di backend itu.
+
+### Diperbaiki
+
+- Repo sumber: tes di salinan publik membaca pesan dalam bahasa sumbernya, jadi `cargo test` di sana tidak lagi gagal
+  karena pesan bawaan berbahasa Inggris.
+
 ## [0.6.4] — 2026-12-02
 
 ### Memutus

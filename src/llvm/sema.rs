@@ -277,7 +277,7 @@ pub fn resolve_prim(p: &PrimTy) -> JrgType {
         PrimTy::I64 => JrgType::I64, PrimTy::I128 => JrgType::I128, PrimTy::Isize => JrgType::I64,
         PrimTy::U8 => JrgType::U8, PrimTy::U16 => JrgType::U16, PrimTy::U32 => JrgType::U32,
         PrimTy::U64 => JrgType::U64, PrimTy::U128 => JrgType::U128, PrimTy::Usize => JrgType::U64,
-        PrimTy::Int => JrgType::I64, PrimTy::Uint => JrgType::U64,
+        PrimTy::Int => JrgType::int_bawaan(), PrimTy::Uint => JrgType::U64,
         // `f32` di JRG anotasi, bukan tempat penyimpanan: acuannya memegang
         // `f64`, dan yang membulatkan ke 32 bit cuma batas FFI.
         PrimTy::F32 => JrgType::F64, PrimTy::F64 => JrgType::F64,
@@ -376,7 +376,7 @@ fn resolve_named(nt: &NamedType, ctx: &TypeResolveCtx) -> Result<JrgType, String
             let e = resolve_type_expr(&nt.args[1], ctx)?;
             Ok(JrgType::Enum(super::mangle::mangle_result(&t, &e)))
         }
-        "int" => Ok(JrgType::I64),
+        "int" => Ok(JrgType::int_bawaan()),
         "uint" => Ok(JrgType::U64),
         "float" => Ok(JrgType::F64),
         "bool" => Ok(JrgType::Bool),

@@ -17,7 +17,7 @@ pub fn fmt_hexfloat(v: f64) -> String {
 /// Tipe yang dipakai sebuah literal kalau TIDAK ada konteks yang memberinya.
 fn tipe_literal_tanpa_konteks(lit: &LitKind) -> Option<JrgType> {
     match lit {
-        LitKind::Int(_) => Some(JrgType::I64),
+        LitKind::Int(_) => Some(JrgType::int_bawaan()),
         LitKind::Float(_) => Some(JrgType::F64),
         _ => None,
     }

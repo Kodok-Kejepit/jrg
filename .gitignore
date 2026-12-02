@@ -2,6 +2,7 @@
 /runtime/target/
 /jembatan/target/
 /web/target/
+/wasm-rt/target/
 a.out
 a.out.ll
 *.out
